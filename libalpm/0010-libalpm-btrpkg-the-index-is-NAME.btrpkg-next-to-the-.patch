@@ -1,7 +1,7 @@
 From cc0e4f661984bb7f00a929703a89e32cc4fc7087 Mon Sep 17 00:00:00 2001
 From: Jonny Heggheim <hegjon@gmail.com>
 Date: Sun, 22 Nov 2026 13:14:17 +0200
-Subject: [PATCH 10/12] libalpm: btrpkg: the index is NAME.btrpkg next to the
+Subject: [PATCH 10/13] libalpm: btrpkg: the index is NAME.btrpkg next to the
  package file
 
 btrpkg.index is now NAME.btrpkg: repositories keep the thin index beside

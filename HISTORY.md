@@ -4,6 +4,24 @@ The current state is in `README.md`. The sections below were written as the work
 `.btridx`, `chunks/`) and options that have changed since. The first prototype's own description
 is at the end ("The spike").
 
+## libalpm patch 13: a damaged cache file is downloaded again (2026-11-26)
+
+A `NAME.pkg.btr` already in the cache counted as downloaded whatever its state, and libalpm's
+reader only required a cache file to be at least as long as its index says. Patch 13 checks such
+a file in `btr_select` (header ID from the database, exact length) and removes one that fails, so
+it is downloaded again; the reader requires the exact length, as btrpkg's does. On t490 (scratch
+DBPath and CacheDir, dev builds of the old and the new libalpm, `-Sw -dd gliff`, 16,605,184-byte
+cache file):
+
+| cache file | old libalpm | new libalpm |
+|---|---|---|
+| a byte long | accepted, nothing downloaded, file stays damaged | removed, downloaded again (0.02 MiB: the rest came from the installed gliff), byte-identical |
+| a byte short | nothing downloaded, then "cache file shorter than its index says", transaction failed | the same as a byte long |
+
+`meson test btrpkg`: 78 subtests (4 new: right length, a byte short, a byte long, a thin index
+as a cache file). Not yet run: the p14s release gate (pacman-robust.sh, pacman-gaps-test.sh,
+plan-count.sh), since p14s is in a night run until 2026-11-27 09:30.
+
 ## btrdb: the trial's result, blobs inside the patch, a refused older index (2026-11-26)
 
 The p14s trial ran from 2026-11-24 14:30 to 2026-11-26 11:23 (`bench/results/btrdb-trial-20261126.tsv`,

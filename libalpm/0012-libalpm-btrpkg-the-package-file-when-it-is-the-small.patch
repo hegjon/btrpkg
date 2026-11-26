@@ -1,7 +1,7 @@
 From 3a95d69b961374cb94378a7c0d4203c5d0ca9f28 Mon Sep 17 00:00:00 2001
 From: Jonny Heggheim <hegjon@gmail.com>
 Date: Mon, 23 Nov 2026 13:32:54 +0200
-Subject: [PATCH 12/12] libalpm: btrpkg: the package file when it is the
+Subject: [PATCH 12/13] libalpm: btrpkg: the package file when it is the
  smaller download
 
 Packages of already-compressed files (kernel modules as .ko.zst) and of

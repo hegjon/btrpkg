@@ -1,0 +1,181 @@
+From 719ae085461d820e5978cbdbfb42473827353075 Mon Sep 17 00:00:00 2001
+From: Jonny Heggheim <hegjon@gmail.com>
+Date: Thu, 26 Nov 2026 14:57:29 +0200
+Subject: [PATCH 13/13] libalpm: btrpkg: download a damaged cache file again
+
+A NAME.pkg.btr already in a cache directory (an earlier -Sw, or a
+transaction that stopped after its download) counted as downloaded
+whatever its state. One a byte short failed validation after the
+download step, and the transaction stopped; one a byte long was accepted.
+
+btr_select now checks such a file before using it: the header ID the
+database gives and exactly the length its index says. One that fails is
+removed with its signature and downloaded again; one that can't be
+removed sends the package to its package file. The cache-file reader
+(_alpm_btr_validate, the archive stream) requires the exact length too,
+as btrpkg's own reader does.
+
+btrdump --cache FILE runs _alpm_btr_validate; the btrpkg test checks a
+cache file of the right length, a byte short and a byte long.
+---
+ lib/libalpm/btrstream.c |  6 ++++--
+ lib/libalpm/sync.c      | 48 +++++++++++++++++++++++++++++++++++++++++
+ test/btrpkg/btrdump.c   | 22 +++++++++++++++++++
+ test/btrpkg/run.sh      | 10 +++++++++
+ 4 files changed, 84 insertions(+), 2 deletions(-)
+
+diff --git a/lib/libalpm/btrstream.c b/lib/libalpm/btrstream.c
+index 88cf6af0..f75c7f94 100644
+--- a/lib/libalpm/btrstream.c
++++ b/lib/libalpm/btrstream.c
+@@ -408,8 +408,10 @@ static btr_index_t *read_index(int fd, const unsigned char *expected_id, uint64_
+ 		return NULL;
+ 	}
+ 	uint64_t il = btr_index_len(&h);
+-	if(btr_cache_len(&h) > file_size) {
+-		snprintf(err, BTR_ERRLEN, "cache file shorter than its index says");
++	/* exactly: pull-ids sets the length, and btrpkg's reader insists on it too */
++	if(btr_cache_len(&h) != file_size) {
++		snprintf(err, BTR_ERRLEN, "cache file is %ju bytes, its index says %ju",
++				(uintmax_t)file_size, (uintmax_t)btr_cache_len(&h));
+ 		return NULL;
+ 	}
+ 	unsigned char *b = malloc(il);
+diff --git a/lib/libalpm/sync.c b/lib/libalpm/sync.c
+index bb480013..d9b55936 100644
+--- a/lib/libalpm/sync.c
++++ b/lib/libalpm/sync.c
+@@ -118,6 +118,50 @@ static int btr_parts_ok(const char *p)
+ 	return 1;
+ }
+ 
++/* A NAME.pkg.btr already in a cache directory (an earlier -Sw, or a transaction that stopped
++ * after its download) is used only when it is whole and the database's version: the header ID
++ * the database gives and exactly the length its index says. One that isn't is removed (with its
++ * signature), so it is downloaded again instead of failing validation after the download step.
++ * -1 when such a file can't be removed: the package then comes as its package file. */
++static int btr_check_cached(alpm_handle_t *handle, alpm_pkg_t *spkg, const char *fn)
++{
++	char *path;
++	/* bounded: each round removes one file or gives up */
++	for(int round = 0; round < 16 && (path = _alpm_filecache_find(handle, fn)); round++) {
++		char err[BTR_ERRLEN] = "";
++		struct stat st;
++		int fd = open(path, O_RDONLY | O_CLOEXEC);
++		if(fd < 0 || fstat(fd, &st) != 0) {
++			snprintf(err, sizeof(err), "%s", strerror(errno));
++		} else if(_alpm_btr_validate(fd, spkg->btr_id, (uint64_t)st.st_size, err) == 0) {
++			close(fd);
++			free(path);
++			return 0;
++		}
++		if(fd >= 0) {
++			close(fd);
++		}
++		_alpm_log(handle, ALPM_LOG_WARNING, _("%s: %s is not usable (%s), downloading it again\n"),
++				spkg->name, path, err);
++		if(unlink(path) != 0) {
++			_alpm_log(handle, ALPM_LOG_WARNING, _("%s: cannot remove %s: %s, using the package file\n"),
++					spkg->name, path, strerror(errno));
++			free(path);
++			return -1;
++		}
++		size_t pl = strlen(path);
++		char *sig = malloc(pl + 5);
++		if(sig) {
++			memcpy(sig, path, pl);
++			strcpy(sig + pl, ".sig");
++			unlink(sig);
++			free(sig);
++		}
++		free(path);
++	}
++	return 0;
++}
++
+ /* Sync targets whose database entry carries btrpkg data come as NAME.pkg.btr cache files,
+  * when a helper is configured and the cache directory is on btrfs (their data is shared with
+  * the installed files by reflink). Everything else is downloaded as usual.
+@@ -166,6 +210,10 @@ static void btr_select(alpm_handle_t *handle, const char *cachedir)
+ 		}
+ 		memcpy(fn, index, len - 7);
+ 		strcpy(fn + len - 7, ".pkg.btr");
++		if(btr_check_cached(handle, spkg, fn) != 0) {
++			free(fn);
++			continue;
++		}
+ 		FREE(spkg->btr_plain);
+ 		spkg->btr_plain = spkg->filename;
+ 		spkg->filename = fn;
+diff --git a/test/btrpkg/btrdump.c b/test/btrpkg/btrdump.c
+index a3bd8f79..0f1607a4 100644
+--- a/test/btrpkg/btrdump.c
++++ b/test/btrpkg/btrdump.c
+@@ -7,14 +7,21 @@
+  *   btrdump --mutate FILE            flip every bit of the index and cut it at every length;
+  *                                    every variant must be rejected (exit 1 otherwise)
+  *   btrdump --chunks TRANSPORT       check every chunk of a transport file (.pkg.btr)
++ *   btrdump --cache FILE             check FILE as a cache file (.pkg.btr): its index, and
++ *                                    exactly the length the index gives (_alpm_btr_validate)
+  */
++#include <fcntl.h>
+ #include <inttypes.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include <sys/stat.h>
++#include <unistd.h>
++
+ #include "btrpkg.h"
++#include "btrstream.h"
+ 
+ static unsigned char *slurp(const char *path, size_t *len)
+ {
+@@ -198,6 +205,21 @@ static int run(int argc, char **argv)
+ 		printf("%s: %zu variants, %zu accepted\n", argv[2], tried, accepted);
+ 		return accepted ? 1 : 0;
+ 	}
++	if(argc == 3 && strcmp(argv[1], "--cache") == 0) {
++		struct stat st;
++		int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
++		if(fd < 0 || fstat(fd, &st) != 0) {
++			perror(argv[2]);
++			return 2;
++		}
++		int r = _alpm_btr_validate(fd, NULL, (uint64_t)st.st_size, err);
++		close(fd);
++		if(r) {
++			fprintf(stderr, "%s: %s\n", argv[2], err);
++			return 1;
++		}
++		return 0;
++	}
+ 	if(argc == 3 && strcmp(argv[1], "--chunks") == 0) {
+ 		unsigned char *b = load(argv[2], &len);
+ 		if(btr_index_parse(b, len, NULL, &x, err)) {
+diff --git a/test/btrpkg/run.sh b/test/btrpkg/run.sh
+index 8fcc2542..fc9e3356 100755
+--- a/test/btrpkg/run.sh
++++ b/test/btrpkg/run.sh
+@@ -34,6 +34,16 @@ refuse "malformed revoked file refused" "$D" --verify "$IDX.sig" "$T/rev" "$IDX"
+ head -c 40 "$IDX.sig" > "$T/short.sig"
+ refuse "truncated signature refused" "$D" --verify "$T/short.sig" "$F/keys" "$IDX"
+ 
++# a cache file is the index, zeros to the next 4 KiB, then the image: its length is exact
++read -r base image < <(awk '$1=="header" && $10=="base"{print $11, $3}' "$F/owe-lockfeed.dump")
++cp "$IDX" "$T/c.pkg.btr"; truncate -s $((base + image)) "$T/c.pkg.btr"
++check "cache file of the right length accepted" "$D" --cache "$T/c.pkg.btr"
++truncate -s $((base + image - 1)) "$T/c.pkg.btr"
++refuse "cache file a byte short refused" "$D" --cache "$T/c.pkg.btr"
++truncate -s $((base + image + 1)) "$T/c.pkg.btr"
++refuse "cache file a byte long refused" "$D" --cache "$T/c.pkg.btr"
++refuse "thin index as a cache file refused" "$D" --cache "$IDX"
++
+ while read -r name expect; do
+ 	if "$D" "$F/crafted/$name.btrpkg" >/dev/null 2>&1; then got=accept; else got=reject; fi
+ 	if [[ $got == "$expect" ]]; then ok "crafted $name: $expect"; else no "crafted $name: expected $expect, got $got"; fi
+-- 
+2.56.1
+

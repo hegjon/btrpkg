@@ -85,6 +85,13 @@ files. Apply with `git am` on that commit of https://gitlab.archlinux.org/pacman
     `btr_select` skips it when `_alpm_sync_load` selects again (the mark stays on the sync
     package for the handle's lifetime); its index and an empty download directory are removed.
     `pacman --debug` logs each such choice with both sizes.
+13. `libalpm: btrpkg: download a damaged cache file again`: a `NAME.pkg.btr` already in a cache
+    directory (an earlier `-Sw`, a transaction that stopped after its download) is used only
+    when its header ID is the database's and its length exactly what its index says; one that
+    isn't is removed with its signature and downloaded again (one that can't be removed sends
+    the package to its package file). The cache-file reader requires the exact length too, as
+    btrpkg's does: before, a file a byte too long was accepted, and one a byte short stopped the
+    transaction after the download step. `btrdump --cache FILE` and 4 more subtests (78 in all).
 
 How it was checked:
 - `test/btrpkg/btrtar` (libalpm's view of an archive): for all 315 packages of the set, the tar
@@ -103,9 +110,9 @@ How it was checked:
 Known gaps: libalpm changes the sync package's file name in place, which a long-running libalpm
 client would see after the transaction; `-U` takes cache files (what `-Sw` and `btrpkg pull`
 leave); `-Sp` URLs are the repository's `.pkg.tar.*` ones, which a
-btrpkg-only server (the ISO's offline mirror) doesn't have; "already in the cache" checks only
-that `NAME.pkg.btr` exists, so a damaged or short cache file is caught later, by the length check
-("cache file shorter than its index says"), instead of being downloaded again.
+btrpkg-only server (the ISO's offline mirror) doesn't have; the btrpart data of a cache file
+already there isn't hashed again before an install (pull-ids checked it when it wrote the file,
+and btrfs's data checksums guard it on disk).
 
 On p14s, after each release: `bench/pacman-gaps-test.sh NAME` (patch 6, 16 checks),
 `bench/pacman-robust.sh` (patches 3, 5, 8: sandbox roles, resume, failover, fallbacks, `-Sc`; 12

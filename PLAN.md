@@ -20,7 +20,9 @@ Done since the iteration 3 plan (details in HISTORY.md):
   prototype with index patches, in a p14s trial until 2026-11-26 12:00 (zchunk dropped).
 - (2026-11-26) btrdb trial done (94 syncs: 742 KB where `pacman -Sy` took 381 MB). Since then a
   patch file carries the new desc blobs (a sync is 2 requests), a client refuses an older index,
-  and the mirror publishes btrdb every minute on its own timer.
+  and the mirror publishes btrdb every minute on its own timer. libalpm patch 13 (pacman-btrpkg
+  14): a damaged `NAME.pkg.btr` already in the cache is downloaded again; committed, waiting for
+  the p14s gate before the push.
 
 Open, waiting for a decision from Jonny:
 - Step 6, the unattended daily update on p14s.

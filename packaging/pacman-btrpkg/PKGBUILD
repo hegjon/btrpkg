@@ -15,7 +15,7 @@ pkgname=pacman-btrpkg
 _commit=54d94116164b0b2202c6061c4a59c6f3e70820d8
 _archpkg=7.1.0.r9.g54d9411-4    # Arch's packaging tag the patches below come from
 pkgver=7.1.0.r9.g54d9411
-pkgrel=13
+pkgrel=14
 pkgdesc="pacman that installs btrpkg packages (reflinked, encoded btrfs writes), beside the system pacman"
 arch=(x86_64 aarch64)
 url="https://github.com/hegjon/btrpkg"
@@ -45,6 +45,7 @@ source=("pacman::git+https://gitlab.archlinux.org/pacman/pacman.git#commit=$_com
         btrpkg-0010-libalpm-btrpkg-the-index-is-NAME.btrpkg-next-to-the-.patch
         btrpkg-0011-makepkg-also-convert-the-packages-to-btrpkg-installe.patch
         btrpkg-0012-libalpm-btrpkg-the-package-file-when-it-is-the-small.patch
+        btrpkg-0013-libalpm-btrpkg-download-a-damaged-cache-file-again.patch
         pacman-btrpkg.conf
         pacstrap-btrpkg)
 sha256sums=('49e9f94553e8d3589830e2023ac0f536389cc01356a349236ea45770d482940f'
@@ -52,18 +53,19 @@ sha256sums=('49e9f94553e8d3589830e2023ac0f536389cc01356a349236ea45770d482940f'
             'de428b496a825772ef49ec5555a386a4b23ffa10b9dfd9907f0671d5c1dc2178'
             '9a734e5d75be603d58aa92e8d29a15466b3ac2af6b7d6f6728dd5c3e5ed8758d'
             '021893dd44ec23251cfc0f2b81c12d832927ea60095d4d2956d9760e8bbfaa58'
-            '708a2b5f6fd4ede04cda1dfcaa975ca12d7cac1d37780059543017d2fbb0a6a4'
-            '2843741bec7a465d67d91380a0ece227a5a0e90aaf905b55b075747481fd6df3'
-            '6df17a3abbbbf13d8fc61f2a978a013167caf8907924948ffdf8046dd6b376c7'
-            '8f21df52f6c40166b1ddb6860a1323004992c40babe98bc331f042bebd837d23'
-            '495012d69679a8f0ae95077bf13c025fb0acf1a6d087e5957b4046f7b13200a4'
-            'ca757361d76870d1663f079c33a34ba563d67c43e01ab6e076c6a95438b91ad2'
-            'b92e15fda52f312e944bedfe73efccd847a083597ca5e835340c654c0c07d6e0'
-            '3024fb4e0a1a122aa50c0b6c4f226baa5c8c27a3f5b8927ed86365ec8966167b'
-            'd73e44b4541084617d2907c35c9965078756a0fc03068f323dd01cf2a34837ce'
-            'ec4db54822bb6818211c5e0c12628a45878b853ee2efbf1d609307ed4e81948a'
-            '4a32868483a7032d47e8f1f1d5af351efdb3b94ab4d3486e2706b5c54497979f'
-            'c6865d76f7411383938e70dad63e52fa553c1c621665ae63df22c4c9d4452fe1'
+            'a49f1bd3cacd4276226b3e83d76f85fb3dec1012a2cbb822eea7507b3f68d0ce'
+            '8f135c29bcd3d493290a9c73719c99ad12d9f13224df86564789b8331d33ef57'
+            '3b817c723b3a4a76e064014a9d8067ae94427b646c8c2f1177a8650ba7684dcc'
+            'b9820decfe38f4311a52789a3ae8482313b16d234537cf62c8775ee1826b0f3e'
+            '66fccdc1afdc90aca669fdb197379b4860dc6f6000bc723769804cfb62796ed0'
+            'ba8ee787b15fb8c4a824cda4154611636bd2bf616a9ca261646fdea486fa0842'
+            '2ff323f5160b7b76dca75c92ee4fd1d45b60ecf57b1d8ba5d0e3b5f342c37404'
+            '9e9b64424b17906e67212cd1891f5c22194ba0f8a6248a3d6bcc080aa9633d60'
+            'dca8fde28cbd2d917c38d09888138407bf7f40f7818dbd710deff628ed4b7401'
+            '140e9a9c6506b380e2aeaac30cde7710d8254eacdb745833b04d22c2ebccf85a'
+            '43c00572866e96515c7ac8409aeee3a6ab30aadcd1c720a0b92ede7b99c5bd7c'
+            'ab3f7650d09526bc82bd089ce87871933da78172018b5331f17a7f98db9d062a'
+            'cef34f071e49bbcfffb2943b79cb63d080ded5ad0ef031092e60a679b8b66f2b'
             '92a7cff709b7922e4faea223b32adabc4a4b59cbea7fca242e3ab58f4ab1a0ac'
             '9baa36c396fff615c46acbad513d9797bb9c9450deae0ffb29dce0ccc9b6f327')
 

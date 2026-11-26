@@ -83,8 +83,9 @@ length (the header records the index length and the image length):
 
 `btrpkg convert` writes a package file straight into a repository (index and btrparts); `pull` and
 `pull-ids` make cache files from a repository. Reading an index parses only its first bytes, so a
-cache file works as an index too. Whatever needs a cache file checks the length: `open_cache()`/`cache_head()` in Rust (exact), libalpm's `read_index` (at
-least that long: "cache file shorter than its index says"). Details: "Format (version 0)" below
+cache file works as an index too. Whatever needs a cache file checks the length, exactly:
+`open_cache()`/`cache_head()` in Rust, libalpm's `read_index`; pacman-btrpkg downloads a cache
+file of the wrong length or ID again instead of using it. Details: "Format (version 0)" below
 and `src/format.rs`.
 
 ## Trust
@@ -106,7 +107,7 @@ and `src/format.rs`.
 
 ## Client: pacman-btrpkg
 
-`pacman-btrpkg` is Arch's pacman 7.1.0 (`54d94116`) plus 11 libalpm patches and one makepkg patch (`libalpm/README.md`),
+`pacman-btrpkg` is Arch's pacman 7.1.0 (`54d94116`) plus 12 libalpm patches and one makepkg patch (`libalpm/README.md`),
 installed beside the system pacman (`/usr/bin/pacman-btrpkg`, `/etc/pacman-btrpkg.conf`, which
 includes `/etc/pacman.conf` and sets `BtrPkgHelper = /usr/bin/btrpkg`). With a helper set and the
 cache on btrfs, a sync target with btrpkg fields comes as `NAME.pkg.btr`:
@@ -446,7 +447,7 @@ extents; its data is never decompressed, copied or written again.
 - `cargo test`: 23 tests (format: bit flips and truncations rejected; convert/pull/install; reuse
   from cache files, installed files and across compressor changes; repo-update; gc; HTTP Range).
   Two need btrfs and skip elsewhere.
-- libalpm: `meson test -C build pacman:btrpkg` (74 subtests on real and crafted indexes), pacman's
+- libalpm: `meson test -C build pacman:btrpkg` (78 subtests on real and crafted indexes and cache-file lengths), pacman's
   own suite.
 - On p14s: `bench/pacman-robust.sh` (sandbox roles, resume, dead and corrupt servers,
   DisableSandbox, fallbacks including the size rule, `-Sc`; 12 checks; each target is counted as
@@ -466,6 +467,5 @@ extents; its data is never decompressed, copied or written again.
   which the agent doesn't run; or a fork's CI).
 - **Left for later**: one multi-server source for fetch-ids, pull-ids and `pacbtr` (server fallback
   is written three ways); committing per package so one bad package doesn't send its repository to
-  package files; splitting `store::pull_many` and `upgrade()`; one fork/exec helper in libalpm;
-  libalpm's cache-file length check (exact, and before the "already in the cache" shortcut).
+  package files; splitting `store::pull_many` and `upgrade()`; one fork/exec helper in libalpm.
 - Code identifiers still say "chunk" for btrpart.
