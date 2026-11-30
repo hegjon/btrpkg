@@ -15,7 +15,7 @@ pkgname=pacman-btrpkg
 _commit=54d94116164b0b2202c6061c4a59c6f3e70820d8
 _archpkg=7.1.0.r9.g54d9411-4    # Arch's packaging tag the patches below come from
 pkgver=7.1.0.r9.g54d9411
-pkgrel=14
+pkgrel=15
 pkgdesc="pacman that installs btrpkg packages (reflinked, encoded btrfs writes), beside the system pacman"
 arch=(x86_64 aarch64)
 url="https://github.com/hegjon/btrpkg"
@@ -46,6 +46,7 @@ source=("pacman::git+https://gitlab.archlinux.org/pacman/pacman.git#commit=$_com
         btrpkg-0011-makepkg-also-convert-the-packages-to-btrpkg-installe.patch
         btrpkg-0012-libalpm-btrpkg-the-package-file-when-it-is-the-small.patch
         btrpkg-0013-libalpm-btrpkg-download-a-damaged-cache-file-again.patch
+        btrpkg-0014-libalpm-btrpkg-the-cache-file-is-a-tar-named-after-t.patch
         pacman-btrpkg.conf
         pacstrap-btrpkg)
 sha256sums=('49e9f94553e8d3589830e2023ac0f536389cc01356a349236ea45770d482940f'
@@ -66,7 +67,8 @@ sha256sums=('49e9f94553e8d3589830e2023ac0f536389cc01356a349236ea45770d482940f'
             '43c00572866e96515c7ac8409aeee3a6ab30aadcd1c720a0b92ede7b99c5bd7c'
             'ab3f7650d09526bc82bd089ce87871933da78172018b5331f17a7f98db9d062a'
             'cef34f071e49bbcfffb2943b79cb63d080ded5ad0ef031092e60a679b8b66f2b'
-            '92a7cff709b7922e4faea223b32adabc4a4b59cbea7fca242e3ab58f4ab1a0ac'
+            '8897a1da9c859e7e1e72ddc5403b195eee2e43cde949cf8759e95ed8cc60aed2'
+            '60e8bed1ed22a6965d36bfcb4eecd9f1d362e06d3a5dcc35b98d603cee5c39c4'
             '9baa36c396fff615c46acbad513d9797bb9c9450deae0ffb29dce0ccc9b6f327')
 
 prepare() {
