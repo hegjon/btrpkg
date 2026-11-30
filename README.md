@@ -14,9 +14,9 @@ Repositories keep the plain `.pkg.tar.zst` beside the btrpkg data: stock pacman 
 database and ignores the btrpkg fields, and pacman-btrpkg falls back to the package file whenever
 the btrpkg path can't be used or would download more.
 
-**Status (2026-11-24): lab trial.** A mirror on the desktop serves Omarchy's edge repository and
+**Status (2026-11-30): lab trial.** A mirror on the desktop serves Omarchy's edge repository and
 Arch's core/extra for x86_64, and Omarchy, ALARM and asahi-alarm for aarch64, at
-`http://192.168.2.2:1764/`. Five lab machines (p14s, x200, t460s, t490, macmini-m1) run
+`http://192.168.2.2:1764/`. Four lab machines (x200, t460s, t490, macmini-m1) are clients, with
 pacman-btrpkg from the `[btrpkg]` CI repository. Signing uses a test key, and the CI packages are
 unsigned. How it got here, with all measurements: `HISTORY.md` (the lab notebook, newest first).
 
@@ -392,7 +392,7 @@ a btrpkg cache file is where the data sits:
   last btrpart is written with fewer blocks than it decodes to (`len` < `unencoded_len` of the
   encoded write): btrfs keeps the whole frame and reads only those blocks.
 - Headers, small files and those last blocks are compressed on the client (zstd 3, like Omarchy's
-  mounts).
+  mounts) where that saves a block; a lone block between two large files stays as it is.
 - The layout follows from the index and the signature alone, so a cache file is whole when it has
   exactly that layout's length (`store::open_cache`), and pacman-btrpkg compares every member with
   the index before it uses one. A cache file that fails is downloaded again.
@@ -623,12 +623,14 @@ offset 36,864, sharing those extents, and copies the last 2,664 bytes.
   cache file read back with a tar reader and unpacked with bsdtar; reuse from cache files,
   installed files and across compressor changes; repo-update; gc). Two need btrfs and skip
   elsewhere; run as root on btrfs they also cover the encoded writes.
-- libalpm: `meson test -C build pacman:btrpkg` (78 subtests on real and crafted indexes and cache-file lengths), pacman's
-  own suite.
-- On p14s: `bench/pacman-robust.sh` (sandbox roles, resume, dead and corrupt servers,
-  DisableSandbox, fallbacks including the size rule, `-Sc`; 12 checks; each target is counted as
+- libalpm: `meson test -C build pacman:btrpkg` (104 subtests on a real index, its cache file,
+  crafted indexes and damaged cache files), pacman's own suite, and `test/btrpkg/e2e.sh` (no
+  root: real packages installed as cache files and as package files into two roots that must be
+  identical, reflinks, `-U`, a cut and a changed cache file, `-Sc`, the size rule; 32 checks).
+- On a lab client, as root: `bench/pacman-robust.sh` (sandbox roles, resume, dead and corrupt
+  servers, DisableSandbox, fallbacks including the size rule, `-Sc`; each target is counted as
   a cache file or a package file), `bench/pacman-gaps-test.sh NAME` (`-U`, signatures,
-  validation records; 16), `bench/plan-count.sh` (each btrpkg step runs once).
+  validation records), `bench/plan-count.sh` (each btrpkg step runs once).
 - Clients: `bench/btrparts-client-check.sh` (throwaway dbpath download), `bench/scratch-root-compare.sh`
   (stock vs btrpkg into scratch roots, compared file by file).
 - btrdb prototype: `python3 btrdb/test_btrdb.py` (index rejection, publish + sync over HTTP,
@@ -644,6 +646,9 @@ offset 36,864, sharing those extents, and copies the last 2,664 bytes.
 - **Left for later**: one multi-server source for fetch-ids and pull-ids; committing per package
   so one bad package doesn't send its repository to package files; splitting `store::pull_many`;
   one fork/exec helper in libalpm.
-- **Device writes and install time** were last measured before the tar cache file and the size
-  rule ("What it saves"); the lab comparison has to be run again with this release.
+- **Not run with the tar cache file yet**: the lab scripts above (they need a client, as root:
+  encoded writes through pacman, the download sandbox, a signed sync) and the lab's comparison
+  of device writes and install time ("What it saves").
+- A first install gets Arch's packages as package files (the size rule), so `pacstrap-btrpkg`
+  no longer writes less than pacstrap for them; whether the rule should give way there is open.
 - Code identifiers still say "chunk" for btrpart.

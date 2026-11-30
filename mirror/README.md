@@ -58,7 +58,7 @@ on a timer of its own: a conditional GET of upstream's db every minute into the 
    counts as finished (`.done`) only if every download worked, so failed ones are retried.
 3. Runs `btrpkg repo-update --keep-going --db-in .upstream.db`. Every new file is checked against
    the database's SHA-256 and upstream's OpenPGP signature (gpgv), converted, its btrparts and
-   signed index published, and the served database replaced last by upstream's with four
+   signed index published, and the served database replaced last by upstream's with three
    `btrpkg.*` lines in `%DATA%` per converted package. A package that can't be converted (e.g. no
    `.sig` upstream: Omarchy aarch64's obsidian) keeps its plain entry.
 4. After all repositories: `btrpkg gc --keep 2` per btrparts directory (skipped if any repository

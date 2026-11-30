@@ -4,6 +4,112 @@ The current state is in `README.md`. The sections below were written as the work
 `.btridx`, `chunks/`) and options that have changed since. The first prototype's own description
 is at the end ("The spike").
 
+## Simplified: the cache file is a tar, 72-byte table entries, no pacbtr (2026-11-30)
+
+Seven of twelve simplifications listed that day, in three steps.
+
+**Removed without a format change** (`787d116`): `pacbtr`/`btrpkg upgrade` (iteration 1's
+upgrader, with its own pacman.conf parser and conflict check; only two bench scripts still
+called it), fetch-ids' estimate mode and `pull-ids --missing-to` (the protocol before `--plan`
+and `--fetch-via`), the options `--verify-data`, `--no-encoded`, `--copy`, `--drop-missing`,
+`--small` (now a constant) and `--h2c` (`--http h2` over `http://` is h2c), and
+`bench/lab-upgrade.sh`, `bench/lab-summary.py`.
+
+**The cache file is a tar** (`3d706c3`, `c60e964`; libalpm patch 14, pacman `f8fca6f4`). It was
+`NAME.pkg.btr`: the index, zeros to 4 KiB, then the image, read by libalpm through a tar stream
+made from the index (`btrstream.c`, 619 lines). It is now `NAME.pkg.tar`, an uncompressed tar
+with the index as its first member `.BTRPKG`, the signature as `.BTRPKG.sig` and the package's
+entries after them, each large file's data on a 4 KiB boundary (a pax record pads the header).
+libalpm reads it with libarchive like any package file, and stock pacman, bsdtar and paccache
+read it too. `btrpkg install` and `fsx::Root` went with the old form. What had to hold, checked
+as root in the `exp-btrfs` container on the desktop's btrfs:
+
+- An encoded write may cover fewer blocks than its frame decodes to (`len` < `unencoded_len`):
+  a file's last btrpart is written with its whole blocks only, and the file's last partial block
+  is ordinary data with the next tar header behind it. Reading back, a same-file and a
+  cross-file `FICLONERANGE` of such extents, and a clone followed by a copy of the tail all gave
+  the file's bytes.
+- libarchive's `archive_filter_bytes(a, 0)` after `archive_read_next_header()` is the member's
+  data offset in an uncompressed tar, also behind pax headers; that is where libalpm reflinks.
+- Seven real packages (git, iputils, shadow, hyprland, glibc, linux-firmware-intel, python: 68 to
+  3,197 members) came out member for member identical to their package files, every large file
+  on a 4 KiB boundary; stock pacman's `-Qlp` prints the same for both, and `-Qip` too apart from
+  the size lines.
+
+Old against new binary, five packages (python, hyprland, glibc, linux-firmware-intel, git) pulled
+from a local repository, 3 rounds, with `sync`:
+
+| | `.pkg.btr` | `.pkg.tar` |
+|---|---:|---:|
+| pull, seconds (3 rounds) | 0.49, 0.41, 0.43 | 0.47, 0.45, 0.45 |
+| cache files, apparent size | 372 MiB | 389 MiB |
+| extents (python) | 1,740 | 4,630 |
+| 4 KiB blocks in uncompressed extents (python) | 560 of 17,748 | 2,939 of 20,702 |
+
+The tar form is 4.6% longer (headers and the padding in front of each large file) and has more,
+smaller extents: every large file now ends with a block of its own, which is too small to be
+stored compressed. hyprland 0.57.1-2 → 0.57.2-2 reuses the same 503 of 647 btrparts either way
+and takes 0.02 s with the old cache file there; from installed files only, 0.05 to 0.06 s
+against 0.03 to 0.05 s, with all 503 btrparts reflinked (the old form reflinked 371 and
+compressed 132 last pieces again).
+
+Two things found on the way:
+- A reader in the C locale warned about a pax path that isn't ASCII ("can't be converted from
+  UTF-8"), and stock pacman takes a member with a warning for the end of the package: `-Qlp`
+  failed and `-U` would have installed a part of it. The cache file now marks such names
+  `hdrcharset=BINARY`, as makepkg's bsdtar does, and libalpm refuses a cache file with a member
+  libarchive warns about.
+- `gc` held its repository locks until a child forked by another thread had exec'd (a test
+  failed with "busy" in one run of seven here); it unlocks explicitly now.
+
+**72-byte table entries, no `btrpkg.index`** (same commits): a table entry lost its image offset
+(the sum of the lengths before it), its compression byte (raw when the stored length is the
+unencoded length) and seven reserved bytes; the database lost `btrpkg.index`, which was
+`%FILENAME%` with another suffix. hyprland's index went from 177,621 to 167,269 B. Readers also
+refuse what the cache tar can't hold: a large file whose data doesn't start a btrpart, an entry
+named `.BTRPKG` or `.BTRPKG.sig`, an xattr name with `=`.
+
+Lines: Rust `src/` 4,931 → 4,574 (tests included, and they grew); libalpm +673 −841
+(`btrstream.c` and `.h`, 674 lines, out; `btrcache.c` and `.h`, 464, in: the check of a cache
+file against its index, which the generated stream didn't need).
+
+Tests: `cargo test` 24 (as a user, and as root on btrfs); `meson test btrpkg` 104 subtests (78
+before), the same verdicts from both index readers on 3,000 fuzzed indexes; pacman's suite in
+the build container 339 passed, 6 expected failures; `test/btrpkg/e2e.sh` 32 checks (fakeroot:
+six packages installed as cache files and as package files, roots identical, all 378 large
+files sharing extents with the cache, `-U` also in the C locale, a changed byte and a cut cache
+file refused, `-Sc`, the size rule).
+
+**Mirror migration** (live, 18:35-18:38): timer stopped, `target/release/btrpkg` rebuilt, all 11
+repositories locked; 2,258 indexes rewritten in place (6,600,800 B less; each one's `btrpkg
+dump` by the old binary equal to the new binary's dump of the new file, apart from the header
+and ID lines), signed again and verified; `repo-update` rewrote the 11 databases from them
+(`converted: 0`, 1,958 entries with btrpkg data, as before, each ID and size checked against
+its index); `gc --dry-run` kept everything; `btrpkg pull` of gliff over HTTP from the mirror
+verified its signature. Btrparts and their names didn't change. Indexes, signatures and
+databases from before are kept as reflinks outside the repository until the clients are over.
+
+Clients with pacman-btrpkg 14 or older ask the database for `btrpkg.index`, don't find it and
+download package files, as stock pacman would.
+
+Not done on 2026-11-30: the lab gate (`pacman-robust.sh`, `pacman-gaps-test.sh`,
+`plan-count.sh`, updated for the new names but not run) and with it the push. p14s, where the
+gate ran, was reinstalled on 2026-11-28 without btrpkg; t460s and macmini-m1 were in another
+run, x200 and t490 unreachable.
+
+### What the mirror's indexes say about download size (2026-11-30)
+
+Computed from every index and database of the mirror (README, "What it saves"):
+- 291 upgrades (previous version on the mirror → current): 3,693.1 MB of package files,
+  2,047.1 MB as btrpkg, 1,922.2 MB with the size rule (132 of them come as package files).
+- First installs: Arch's packages are 25% (x86_64, 828 packages) and 33% (aarch64, 919) larger
+  as btrpkg than as package files, so with the size rule all but 3 of those 1,747 come as
+  package files; Omarchy's are within 2%. The pacstrap comparison of 2026-11-21 (5.65 GB written
+  against 9.63 GB) was made before that rule (2026-11-23) and no longer describes
+  `pacstrap-btrpkg`.
+- Converting Arch's core for x86_64 (201 packages, 702 MB) took 8.2 s with `--jobs 8`; a run
+  with nothing new 0.03 s.
+
 ## libalpm patch 13: a damaged cache file is downloaded again (2026-11-26)
 
 A `NAME.pkg.btr` already in the cache counted as downloaded whatever its state, and libalpm's

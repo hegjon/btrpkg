@@ -3,8 +3,8 @@
 Two Arch packages, built in a clean container by `packaging/build.sh [OUTDIR]` (default
 `packaging/out/`; no root on the host, takes about 5 minutes):
 
-- **`btrpkg-git`** (`btrpkg/`): `/usr/bin/btrpkg`, `/usr/bin/pacbtr` (the same binary, a
-  hardlink), `btrpkg-cache-clean.{service,timer}` (weekly, keeps the newest 3 `.pkg.btr` of each
+- **`btrpkg-git`** (`btrpkg/`): `/usr/bin/btrpkg`, `btrpkg-cache-clean.{service,timer}` (weekly,
+  keeps the newest 3 cache files, `NAME.pkg.tar`, of each
   package in every pacman CacheDir; the timer is not enabled by default, like `paccache.timer`),
   and empty key directories `/usr/share/btrpkg/keys` (packaged keys) and `/etc/btrpkg/keys`
   (local ones). It builds GitHub's HEAD; `BTRPKG_SRC=git+file:///src packaging/build.sh` builds
@@ -54,7 +54,7 @@ packages too) into a btrpkg repository directory:
 |---|---|---|
 | `BTRDEST` | `PKGDEST` | repository directory; package files and `.sig` are reflinked there when it differs |
 | `BTRPARTS` | `pkg` | btrparts directory, relative to `BTRDEST` |
-| `BTRPKG_KEY` | unset | signify secret key for `NAME.pkg.btr.sig` |
+| `BTRPKG_KEY` | unset | signify secret key for `NAME.btrpkg.sig` |
 | `BTRREPO` | unset | `repo-add` to `BTRDEST/BTRREPO.db.tar.zst`, then `btrpkg repo-update --no-gpg` converts the packages and writes their btrpkg fields |
 
 With `BTRREPO` the conversion is repo-update's own, so `PKGFILE.sha256sum` and the database come
@@ -100,7 +100,7 @@ Every `sudo pacman` then runs pacman-btrpkg: omarchy update, its migrations, and
 cleaner way would be a variable for the pacman command in `omarchy-update-pacman`, which is
 Omarchy's call to make.
 
-Repositories without btrpkg data (`btrpkg.index`/`btrpkg.id` in `%DATA%`) are handled exactly as by
+Repositories without btrpkg data (`btrpkg.id` in `%DATA%`) are handled exactly as by
 pacman. The repository's signify public key goes into `/etc/btrpkg/keys/NAME.pub`.
 
 The container uses the host's mirrorlist (and `--network host`, so a local pacoloco works), which

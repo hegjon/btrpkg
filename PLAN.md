@@ -1,4 +1,4 @@
-# btrpkg: status (2026-11-26)
+# btrpkg: status (2026-11-30)
 
 Done since the iteration 3 plan (details in HISTORY.md):
 - Packages from CI for x86_64 and aarch64, published as the `[btrpkg]` repository; all five lab
@@ -23,16 +23,26 @@ Done since the iteration 3 plan (details in HISTORY.md):
   and the mirror publishes btrdb every minute on its own timer. libalpm patch 13 (pacman-btrpkg
   14): a damaged `NAME.pkg.btr` already in the cache is downloaded again; committed, waiting for
   the p14s gate before the push.
+- (2026-11-30) Simplified: `pacbtr`/`btrpkg upgrade`, fetch-ids' estimate mode and the unused
+  options are gone; the cache file is a plain tar `NAME.pkg.tar` (index and signature as its
+  first members), so libalpm's synthesized tar stream is gone too (patch 14, pacman-btrpkg 15);
+  a table entry is 72 bytes; the database has no `btrpkg.index`. Live mirrors migrated in place
+  (2,258 indexes rewritten and signed again). Built and tested on the desktop; the lab gate and
+  the push are still to do, and until the clients have pacman-btrpkg 15 they get package files
+  from the migrated mirror.
 
 Open, waiting for a decision from Jonny:
-- Step 6, the unattended daily update on p14s.
+- Step 6, the unattended daily update on p14s (reinstalled 2026-11-28 without btrpkg: which
+  machine the trial and the release gate run on).
+- The size rule on first installs: Arch's packages are 25-33% larger as btrpkg, so nearly all of
+  them come as package files and `pacstrap-btrpkg` installs them the stock way.
 - Step 7, the rest: a real signing key and keyring package, signed `[btrpkg]` packages, where an
   Omarchy btrpkg repository is published (R2/S3), database signing.
 - Building the btrpkg ISO (the build formats loop images; or a fork's CI).
 
-Open, no decision needed (each its own task): one multi-server source for fetch-ids, pull-ids and
-pacbtr; per-package commit in pull_many; splitting pull_many and upgrade(); one fork/exec helper in
-libalpm; indexes over one connection; step 8, adopting existing installs.
+Open, no decision needed (each its own task): one multi-server source for fetch-ids and pull-ids;
+per-package commit in pull_many; splitting pull_many; one fork/exec helper in libalpm; step 8,
+adopting existing installs.
 
 
 # btrpkg: iteration 3 plan (2026-11-21)

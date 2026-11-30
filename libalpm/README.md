@@ -6,18 +6,18 @@ files. Apply with `git am` on that commit of https://gitlab.archlinux.org/pacman
 1. `libalpm: read btrpkg indexes and their signatures`: `lib/libalpm/btrpkg.c` parses and checks
    a version 0 index with the same checks and verdicts as `src/format.rs`, and verifies the
    signify signature (Ed25519 through OpenSSL). `test/btrpkg` (`meson test -C build btrpkg`):
-   73 subtests on committed fixtures (a real index and signature, every bit flip and cut, crafted
-   indexes from `bench/craft_indexes.py`).
+   subtests on committed fixtures (a real index and signature, every bit flip and cut, crafted
+   indexes from `bench/craft_indexes.py`; `test/btrpkg/make-fixtures.sh` makes them again).
 
 2. `libalpm: install btrpkg packages from sync repositories`: with `BtrPkgHelper` set in
    pacman.conf (e.g. `BtrPkgHelper = /usr/bin/btrpkg`) and the cache directory on btrfs, sync
-   targets whose database entry has `btrpkg.index`/`btrpkg.id` in `%DATA%` are downloaded as
-   `NAME.pkg.btr` by `btrpkg pull-ids` (one download queue per repository, data reused from the
+   targets whose database entry has `btrpkg.id` in `%DATA%` are downloaded as cache files
+   by `btrpkg pull-ids` (one download queue per repository, data reused from the
    installed versions), validated by header ID (instead of `%SHA256SUM%`) and signify signature
-   (instead of OpenPGP, keys in `/etc/btrpkg/keys`, `/usr/share/btrpkg/keys`), read through
-   `_alpm_open_archive` as a tar stream made from the index (`btrstream.c`), and extracted by
+   (instead of OpenPGP, keys in `/etc/btrpkg/keys`, `/usr/share/btrpkg/keys`), and extracted by
    pacman's usual code, except that large files are reflinked from the cache file (new file next
    to the target, owner, mode, xattrs, mtime, rename). Without `BtrPkgHelper` nothing changes.
+   (The cache file's form, and how libalpm reads it: patch 14.)
 
 3. `libalpm: btrpkg downloads in pacman's sandbox, with real sizes and progress`: the download
    is split in two processes. `btrpkg fetch-ids` (network) runs as `DownloadUser` under pacman's
@@ -42,14 +42,13 @@ files. Apply with `git am` on that commit of https://gitlab.archlinux.org/pacman
    fetches straight into the cache files, without the download directory's second write.
 
 6. `libalpm: btrpkg: pacman -U of .pkg.btr, -Sp without btrpkg, signify not recorded as pgp`:
-   - `pacman -U NAME.pkg.btr` (and `-Qp`): the `.sig` beside it is signify, checked against the
+   - `pacman -U` of a cache file (and `-Qp`): its signature is signify, checked against the
      btrpkg keys as `LocalFileSigLevel` asks, never handed to GPGME. Every chunk's data is
      checked against the index first: a cache file pull-ids didn't assemble has had no other
-     check, and before this a damaged `.pkg.btr` installed silently.
+     check.
    - A transaction that only prints (`NOLOCK`, which `pacman -Sp` sets) doesn't select or plan
      btrpkg downloads: it shows the repository's file names and sizes, as stock pacman does, with
-     no network I/O, as root or not. Before, as root, it fetched indexes and printed a `.pkg.btr`
-     URL that no server has.
+     no network I/O, as root or not.
    - The signify check is recorded as extended data, `btrpkg-validation=signify:KEYFILE`
      (`pacman -Qii` shows it), and `%VALIDATION%` says `sha256` (the header-ID check), not
      `pgp`. A new `%VALIDATION%` token would make the stock pacman that shares the local
@@ -72,11 +71,10 @@ files. Apply with `git am` on that commit of https://gitlab.archlinux.org/pacman
    `_alpm_sync_prepare` (a second `fetch-ids --index-only` and `pull-ids --plan` per repository,
    hashing all reusable local data again).
 
-10. `libalpm: btrpkg: the index is NAME.btrpkg next to the package file`: `btrpkg.index` must be
-    `NAME.btrpkg` (no `/`), the repository's thin index beside `NAME.pkg.tar.zst`; the cache file
-    made from it is `NAME.pkg.btr` with the same signature, and the download directory between
-    fetch-ids and pull-ids holds `NAME.btrpkg`. Any other form (`NAME.pkg.btr` of layouts before
-    version 0, `index/NAME.btridx`) is unusable data, so such a database gets package files.
+10. `libalpm: btrpkg: the index is NAME.btrpkg next to the package file`: the repository's thin
+    index is `NAME.btrpkg` beside `NAME.pkg.tar.zst`, and the download directory between
+    fetch-ids and pull-ids holds `NAME.btrpkg`. (Since patch 14 the name comes from
+    `%FILENAME%`.)
 11. `makepkg: also convert the packages to btrpkg (installed as makebtrpkg)`: not libalpm; see
     `packaging/README.md` (makebtrpkg).
 12. `libalpm: btrpkg: the package file when it is the smaller download`: after `pull-ids --plan`,
@@ -85,19 +83,44 @@ files. Apply with `git am` on that commit of https://gitlab.archlinux.org/pacman
     `btr_select` skips it when `_alpm_sync_load` selects again (the mark stays on the sync
     package for the handle's lifetime); its index and an empty download directory are removed.
     `pacman --debug` logs each such choice with both sizes.
-13. `libalpm: btrpkg: download a damaged cache file again`: a `NAME.pkg.btr` already in a cache
+13. `libalpm: btrpkg: download a damaged cache file again`: a cache file already in a cache
     directory (an earlier `-Sw`, a transaction that stopped after its download) is used only
-    when its header ID is the database's and its length exactly what its index says; one that
-    isn't is removed with its signature and downloaded again (one that can't be removed sends
-    the package to its package file). The cache-file reader requires the exact length too, as
-    btrpkg's does: before, a file a byte too long was accepted, and one a byte short stopped the
-    transaction after the download step. `btrdump --cache FILE` and 4 more subtests (78 in all).
+    when its header ID is the database's and it checks out (patch 14: every member against the
+    index); one that doesn't is removed and downloaded again (one that can't be removed sends
+    the package to its package file).
+14. `libalpm: btrpkg: the cache file is a tar, named after the package file`:
+    - The cache file is `NAME.pkg.tar`, an uncompressed tar with the index as its first member
+      `.BTRPKG` and the signify signature as `.BTRPKG.sig` (no `.sig` file beside it).
+      `btrstream.c`, which made a tar stream from the index for pacman's archive code, is gone:
+      `_alpm_open_archive` opens the cache file like any package file.
+    - `btrcache.c` checks a cache file against its index before it is used: the index member
+      (header ID, nothing after it), then exactly one member per entry, in the index's order, with
+      its path, type, mode, owner, mtime, size, link target and xattrs, every small file's data,
+      every large file's data on a 4 KiB boundary, and the archive's end where btrpkg puts it.
+      A member libarchive warns about fails too (pacman's extraction loop would take it for the
+      end of the package). For `pacman -U` and `-Qp` the data of every large file is hashed as
+      well, btrpart by btrpart, read at the offsets the install reflinks.
+    - Installing reflinks a large file's whole 4 KiB blocks from the tar (the member's data
+      offset is `archive_filter_bytes()` after its header) and copies the rest of its last block,
+      which the next tar header follows.
+    - A btrpart table entry is 72 bytes (two lengths, two hashes; image offset and compression
+      are derived). The reader also refuses what a cache file can't hold: a large file whose data
+      doesn't start a btrpart, an entry named `.BTRPKG` or `.BTRPKG.sig`, an xattr name with `=`.
+    - The database has no `btrpkg.index`: for `%FILENAME%` `NAME.pkg.tar.EXT` the index is
+      `NAME.btrpkg` and the cache file `NAME.pkg.tar`. A package published as an uncompressed
+      `NAME.pkg.tar` comes as its package file, and `makebtrpkg` doesn't convert one.
+    - `pacman -Sc` also removes the `NAME.pkg.btr` files of the cache-file form before.
+    - 104 subtests: the fixtures are made from dbus-broker-units 37-3, with a cache file and 17
+      damaged copies of it (`test/btrpkg/craft_cache_tars.py`).
 
 How it was checked:
-- `test/btrpkg/btrtar` (libalpm's view of an archive): for all 315 packages of the set, the tar
-  stream from the btrpkg cache file equals the original `.pkg.tar.zst`, entry for entry, data
-  included (shadow's two `security.capability` files: the original tar carries the xattr twice,
-  as LIBARCHIVE.xattr and SCHILY.xattr; the same value).
+- `test/btrpkg/e2e.sh` (no root: fakeroot, a local repository of real packages plus one with
+  every kind of entry, on btrfs): the build's pacman installs them as cache files and the
+  system's pacman as package files; the two roots must be identical (type, mode, owner, size,
+  mtime, xattrs, sha256, database entries), every large file must share its extents with the
+  cache, and `-U` (also in the C locale), a changed data byte, a cut cache file, `-Sc` and the
+  size rule are exercised. Stock pacman reads the cache files with `-Qip` and `-Qlp` like their
+  package files. 32 checks.
 - `bench/lab-pacman-e2e.sh` on p14s (live system, reset by snapper between runs): stock pacman
   and patched pacman install the same targets; the manifests of every installed file (type,
   mode, owner, size, mtime, xattrs, sha256) and the local database entries must be identical.
@@ -108,11 +131,13 @@ How it was checked:
   (environment), plus the new `btrpkg` test.
 
 Known gaps: libalpm changes the sync package's file name in place, which a long-running libalpm
-client would see after the transaction; `-U` takes cache files (what `-Sw` and `btrpkg pull`
-leave); `-Sp` URLs are the repository's `.pkg.tar.*` ones, which a
+client would see after the transaction; `-Sp` URLs are the repository's `.pkg.tar.*` ones, which a
 btrpkg-only server (the ISO's offline mirror) doesn't have; the btrpart data of a cache file
 already there isn't hashed again before an install (pull-ids checked it when it wrote the file,
-and btrfs's data checksums guard it on disk).
+and btrfs's data checksums guard it on disk); the check of a cache file compares what a tar
+reader sees, not the tar's padding bytes or pax records it doesn't know; a file in the cache
+directory named like a package's cache file that isn't one is removed as unusable; a package
+with a root member `.BTRPKG.sig` can't be converted.
 
 On p14s, after each release: `bench/pacman-gaps-test.sh NAME` (patch 6, 16 checks),
 `bench/pacman-robust.sh` (patches 3, 5, 8: sandbox roles, resume, failover, fallbacks, `-Sc`; 12
