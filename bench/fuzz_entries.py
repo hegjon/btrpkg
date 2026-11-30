@@ -9,7 +9,7 @@ entries section (sometimes the blob), then re-compresses and rebuilds the header
 import hashlib, os, random, struct, sys
 import zstandard
 
-HDR, ENT = 256, 88
+HDR, ENT = 256, 72
 
 def sha(b): return hashlib.sha256(b).digest()
 

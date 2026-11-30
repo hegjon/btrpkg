@@ -1060,6 +1060,10 @@ mod tests {
             ("usr/a-4096".into(), text(4096)), ("usr/b-4097".into(), noise(4097, 1)), ("usr/c-8192".into(), text(8192)),
             ("usr/d-131172".into(), text(131_172)), ("usr/e-200123".into(), noise(200_123, 2)), ("usr/e-copy".into(), noise(200_123, 2)),
             ("usr/f-1".into(), b"x".to_vec()), ("usr/g-300000".into(), text(300_000)), (long.clone(), text(5000)),
+            // names that aren't ASCII: a short one with a pax record of its own (the padding), and
+            // long ones, of a large and a small file
+            ("usr/k-\u{e9}".into(), text(5000)),
+            (format!("{longdir}/{}\u{e9}", "g".repeat(60)), text(6000)), (format!("{longdir}/{}\u{e5}", "h".repeat(60)), text(10)),
         ];
         let mut ents: Vec<TarEnt> = vec![(".PKGINFO", F, 0o644, b"pkgname = al\n", None), ("usr", D, 0o755, b"", None),
             ("usr/share", D, 0o755, b"", None), (&longdir, D, 0o755, b"", None)];
@@ -1101,6 +1105,10 @@ mod tests {
             assert!(b.len() <= 4096 || m.2 % 4096 == 0, "{p}: data at {}", m.2);
             assert_eq!(m.1, if p.ends_with('1') { 0o4755 } else { 0o644 }, "{p}");
         }
+        // also in a locale that has no character for a name's bytes (what makepkg runs bsdtar in)
+        let out = std::process::Command::new("bsdtar").env("LC_ALL", "C").arg("-tf").arg(&c1).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "bsdtar in the C locale: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.iter().filter(|&&b| b == b'\n').count(), members.len());
         let len = fs::metadata(&c1).unwrap().len();
         assert_eq!(len % 4096, 0);
         let c = store::open_cache(&c1).unwrap();

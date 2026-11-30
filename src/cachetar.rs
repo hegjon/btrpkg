@@ -96,11 +96,13 @@ const MAX_ID: u64 = 0o7777777;
 const MAX_OCTAL12: u64 = 0o77777777777;
 
 /// A pax record: "LEN KEY=VALUE\n", LEN counting itself.
-fn record(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+fn record(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
     let base = key.len() + value.len() + 3;
     let mut len = base + 1;
     while len != base + len.to_string().len() { len += 1; }
-    out.extend_from_slice(format!("{len} {key}=").as_bytes());
+    out.extend_from_slice(format!("{len} ").as_bytes());
+    out.extend_from_slice(key);
+    out.push(b'=');
     out.extend_from_slice(value);
     out.push(b'\n');
 }
@@ -109,15 +111,18 @@ fn record(out: &mut Vec<u8>, key: &str, value: &[u8]) {
 /// `align`, the bytes after them (the member's data) start on a 4 KiB boundary.
 fn member(out: &mut Vec<u8>, start: u64, path: &[u8], kind: u8, e: &Entry, size: u64, link: &[u8], align: bool) {
     let mut recs = Vec::new();
-    let utf8 = std::str::from_utf8(path).is_ok() && std::str::from_utf8(link).is_ok();
-    if (path.len() > 100 || link.len() > 100) && !utf8 { record(&mut recs, "hdrcharset", b"BINARY"); }
-    if path.len() > 100 { record(&mut recs, "path", path); }
-    if link.len() > 100 { record(&mut recs, "linkpath", link); }
-    if e.uid as u64 > MAX_ID { record(&mut recs, "uid", e.uid.to_string().as_bytes()); }
-    if e.gid as u64 > MAX_ID { record(&mut recs, "gid", e.gid.to_string().as_bytes()); }
-    if size > MAX_OCTAL12 { record(&mut recs, "size", size.to_string().as_bytes()); }
-    if !(0..=MAX_OCTAL12 as i64).contains(&e.mtime) { record(&mut recs, "mtime", e.mtime.to_string().as_bytes()); }
-    for (k, v) in &e.xattrs { record(&mut recs, &format!("SCHILY.xattr.{}", String::from_utf8_lossy(k)), v); }
+    // Names are bytes, as in makepkg's package files (bsdtar in the C locale): a pax path that
+    // isn't plain ASCII says so, or a reader in a locale without those characters warns about
+    // the entry, which pacman takes for the end of the package.
+    let long = |s: &[u8]| s.len() > 100;
+    if (long(path) && !path.is_ascii()) || (long(link) && !link.is_ascii()) { record(&mut recs, b"hdrcharset", b"BINARY"); }
+    if long(path) { record(&mut recs, b"path", path); }
+    if long(link) { record(&mut recs, b"linkpath", link); }
+    if e.uid as u64 > MAX_ID { record(&mut recs, b"uid", e.uid.to_string().as_bytes()); }
+    if e.gid as u64 > MAX_ID { record(&mut recs, b"gid", e.gid.to_string().as_bytes()); }
+    if size > MAX_OCTAL12 { record(&mut recs, b"size", size.to_string().as_bytes()); }
+    if !(0..=MAX_OCTAL12 as i64).contains(&e.mtime) { record(&mut recs, b"mtime", e.mtime.to_string().as_bytes()); }
+    for (k, v) in &e.xattrs { record(&mut recs, &[b"SCHILY.xattr.", k.as_slice()].concat(), v); }
     let pos = start + out.len() as u64;
     debug_assert!(pos % 512 == 0);
     if align && (!recs.is_empty() || (pos + 512) % BLOCK != 0) {

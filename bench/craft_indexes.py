@@ -9,7 +9,7 @@ Readers (btrpkg dump, libalpm's btrdump) must accept exactly the "accept" ones.
 import hashlib, os, struct, sys
 import zstandard
 
-HDR, ENT = 256, 88
+HDR, ENT = 256, 72
 VER = 0  # the format version readers accept (src/format.rs VERSION)
 
 def sha(b): return hashlib.sha256(b).digest()
@@ -20,7 +20,8 @@ def parse(b):
     table = b[HDR:HDR + n * ENT]
     ez = b[HDR + n * ENT:HDR + n * ENT + el]
     bz = b[HDR + n * ENT + el:HDR + n * ENT + el + bl]
-    chunks = [list(struct.unpack_from("<QIIB7x32s32s", table, i * ENT)) for i in range(n)]
+    # a chunk: [unencoded length, stored length, stored hash, unencoded hash]
+    chunks = [list(struct.unpack_from("<II32s32s", table, i * ENT)) for i in range(n)]
     er = zstandard.ZstdDecompressor().decompress(ez, max_output_size=erl)
     blob = zstandard.ZstdDecompressor().decompress(bz, max_output_size=brl) if brl else b""
     return image, chunks, decode_entries(er), blob
@@ -51,7 +52,7 @@ def encode_entries(es):
     return b"".join(w)
 
 def build(image, chunks, es, blob, er=None, hdr_patch=None, ez=None):
-    table = b"".join(struct.pack("<QIIB7x32s32s", *c) for c in chunks)
+    table = b"".join(struct.pack("<II32s32s", *c) for c in chunks)
     er = encode_entries(es) if er is None else er
     ez = zstandard.ZstdCompressor(level=3, write_content_size=True).compress(er) if ez is None else ez
     bz = zstandard.ZstdCompressor(level=3, write_content_size=True).compress(blob)
@@ -106,8 +107,14 @@ def main():
     case("xattr_empty_name", "reject", f=ent(d, x=[(b"", b"v")]))
     case("xattr_nul_name", "reject", f=ent(d, x=[(b"user.a\0b", b"v")]))
     case("xattr_ok", "accept", f=ent(d, x=[(b"user.a", b"\0\1\2")]))
+    case("xattr_equals_name", "reject", f=ent(d, x=[(b"user.a=b", b"v")]))
+    # the cache file's own member names
+    case("name_index_member", "reject", f=add(kind=1, path=b".BTRPKG"))
+    case("name_sig_member", "reject", f=add(kind=2, path=b".BTRPKG.sig", target=b"x"))
     case("large_unaligned", "reject", f=ent(large, off=es[large]["off"] + 1))
     case("large_past_image", "reject", f=ent(large, off=image))
+    # inside the image, but not where a chunk starts
+    case("large_mid_chunk", "reject", f=ent(large, off=es[large]["off"] + 4096, size=1))
     case("large_size0", "reject", f=ent(large, size=0))
     case("large_size_huge", "reject", f=ent(large, size=2**64 - 1))
     case("large_off_overflow", "reject", f=ent(large, off=2**64 - 4096))
@@ -139,24 +146,17 @@ def main():
     def ch(i, k, v):
         def f(c, e): c[i][k] = v
         return f
-    z = next(i for i, c in enumerate(chunks) if c[3] == 2)
-    case("chunk_gap", "reject", f=ch(1 if len(chunks) > 1 else 0, 0, chunks[1 if len(chunks) > 1 else 0][0] + 4096))
-    case("chunk_len0", "reject", f=ch(z, 1, 0))
-    case("chunk_len_unaligned", "reject", f=ch(z, 1, chunks[z][1] - 1))
-    case("chunk_comp1", "reject", f=ch(z, 3, 1))
-    case("chunk_zstd_not_smaller", "reject", f=ch(z, 2, chunks[z][1]))
-    case("chunk_zstd_enc0", "reject", f=ch(z, 2, 0))
-    case("chunk_raw_hash_differs", "reject", f=lambda c, e: (c[z].__setitem__(3, 0), c[z].__setitem__(2, c[z][1])))
-    case("chunk_too_long", "reject", f=ch(z, 1, 131072 + 4096))
+    z = next(i for i, c in enumerate(chunks) if c[1] < c[0])  # a zstd chunk
+    case("chunk_len0", "reject", f=ch(z, 0, 0))
+    case("chunk_len_unaligned", "reject", f=ch(z, 0, chunks[z][0] - 1))
+    case("chunk_too_long", "reject", f=ch(z, 0, 131072 + 4096))
+    case("chunk_stored_len0", "reject", f=ch(z, 1, 0))
+    case("chunk_stored_longer", "reject", f=ch(z, 1, chunks[z][0] + 1))
+    # stored length = unencoded length means raw: the two hashes must then be equal
+    case("chunk_raw_two_hashes", "reject", f=ch(z, 1, chunks[z][0]))
+    case("chunk_raw_ok", "accept", f=lambda c, e: (c[z].__setitem__(1, c[z][0]), c[z].__setitem__(2, c[z][3])))
     case("chunks_short_of_image", "reject", image=image + 4096)
-    case("chunk_reserved", "reject", f=lambda c, e: None, chunks=chunks)  # placeholder replaced below
-    # reserved chunk bytes need a raw table edit
-    raw = bytearray(build(image, chunks, es, blob))
-    t0 = HDR + z * ENT + 17
-    raw[t0] = 1
-    tbl = bytes(raw[HDR:HDR + len(chunks) * ENT])
-    hdr = bytearray(raw[:HDR]); hdr[64:96] = sha(tbl); hdr[224:256] = sha(bytes(hdr[:224]))
-    open(f"{out}/chunk_reserved.btrpkg", "wb").write(bytes(hdr) + bytes(raw[HDR:]))
+    case("chunks_past_image", "reject", image=image - 4096)
     with open(f"{out}/cases.txt", "w") as f:
         for n, e in cases: f.write(f"{n} {e}\n")
     print(f"{len(cases)} cases in {out}")

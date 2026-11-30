@@ -105,6 +105,13 @@ pub(crate) fn remove(p: &Path, dry: bool, bytes: &mut u64) -> Result<bool> {
     Ok(true)
 }
 
+/// A repository's lock, released when dropped. Unlocked explicitly: closing alone leaves it held
+/// while a child forked by another thread still has the descriptor (until its exec).
+struct Lock(std::fs::File);
+impl Drop for Lock {
+    fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) }; }
+}
+
 pub(crate) fn gc(parts: &Path, o: &GcOpts) -> Result<GcStats> {
     ensure!(o.keep >= 1, "--keep must be at least 1 (the current version)");
     let parts = parts.canonicalize().with_context(|| parts.display().to_string())?;
@@ -118,7 +125,7 @@ pub(crate) fn gc(parts: &Path, o: &GcOpts) -> Result<GcStats> {
         let f = OpenOptions::new().create(true).truncate(false).write(true).open(d.join(".lock"))?;
         ensure!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "{}: busy (a mirror run holds .lock); try again later", d.display());
-        locks.push(f);
+        locks.push(Lock(f));
     }
     let repos: Vec<Repo> = dirs.iter().map(|d| read_repo(d, &parts)).collect::<Result<_>>()?;
     let now = SystemTime::now();

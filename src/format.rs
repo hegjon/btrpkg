@@ -314,17 +314,21 @@ fn safe_path(p: &[u8]) -> bool {
 /// Everything installing relies on: safe paths, known kinds, data inside the image or blob, no
 /// path that leads through a symlink or file of the same package, and hardlinks only to files
 /// the package placed before. (pacman refuses to extract through symlinks already on disk.)
-pub fn check_entries(entries: &[Entry], image_len: u64, blob_len: u64) -> Result<()> {
+/// What installing and the cache file's layout rely on. `chunks`: the index's table.
+pub fn check_entries(entries: &[Entry], chunks: &[Chunk], image_len: u64, blob_len: u64) -> Result<()> {
     let mut files: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut not_dirs: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     for e in entries {
         let name = || String::from_utf8_lossy(&e.path).into_owned();
         ensure!(safe_path(&e.path), "unsafe path {:?}", name());
+        // the cache file's own members
+        ensure!(e.path != b".BTRPKG" && e.path != b".BTRPKG.sig", "{}: a name the cache file uses", name());
         for (i, _) in e.path.iter().enumerate().filter(|(_, &c)| c == b'/') {
             ensure!(!not_dirs.contains(&e.path[..i]), "{}: leads through a symlink or file of the package", name());
         }
         ensure!(!e.target.contains(&0), "{}: NUL in link target", name());
-        ensure!(e.xattrs.iter().all(|(k, _)| !k.is_empty() && !k.contains(&0)), "{}: bad xattr name", name());
+        // (a pax record is KEY=VALUE: a name with `=` can't be told from its value)
+        ensure!(e.xattrs.iter().all(|(k, _)| !k.is_empty() && !k.contains(&0) && !k.contains(&b'=')), "{}: bad xattr name", name());
         match e.kind {
             K_DIR => {}
             K_SYMLINK => ensure!(!e.target.is_empty(), "{}: symlink without target", name()),
@@ -332,9 +336,13 @@ pub fn check_entries(entries: &[Entry], image_len: u64, blob_len: u64) -> Result
                 "{}: hardlink to something other than an earlier file of the package", name()),
             K_FILE if e.small => ensure!(e.data_off.checked_add(e.size).is_some_and(|end| end <= blob_len),
                 "{}: small file outside the blob", name()),
-            K_FILE => ensure!(e.size > 0 && e.data_off % BLOCK == 0
-                && checked_align(e.size).and_then(|a| e.data_off.checked_add(a)).is_some_and(|end| end <= image_len),
-                "{}: file outside the image", name()),
+            K_FILE => {
+                ensure!(e.size > 0 && e.data_off % BLOCK == 0
+                    && checked_align(e.size).and_then(|a| e.data_off.checked_add(a)).is_some_and(|end| end <= image_len),
+                    "{}: file outside the image", name());
+                // a file's data is its own btrparts: the cache file holds it as whole btrparts
+                ensure!(chunks.binary_search_by_key(&e.data_off, |c| c.image_off).is_ok(), "{}: file data doesn't start a btrpart", name());
+            }
             k => anyhow::bail!("{}: unknown entry kind {k}", name()),
         }
         match e.kind {
@@ -438,7 +446,7 @@ pub fn assemble(chunks: &[Chunk], image_len: u64, entries_z: &[u8], entries_raw_
 }
 
 pub fn build_index(entries: &[Entry], small: &[u8], chunks: &[Chunk], image_len: u64) -> Result<Vec<u8>> {
-    check_entries(entries, image_len, small.len() as u64)?;
+    check_entries(entries, chunks, image_len, small.len() as u64)?;
     let er = encode_entries(entries);
     let ez = zstd::bulk::Compressor::new(META_LEVEL)?.compress(&er)?;
     let bz = zstd::bulk::Compressor::new(META_LEVEL)?.compress(small)?;
@@ -504,7 +512,7 @@ pub fn read_index_checked(r: &mut impl Read, trust: &dyn Fn(&[u8]) -> Result<()>
     let bz = read_n(r, hdr.blob_len, "small-file blob")?;
     ensure!(sha256(&bz) == hdr.blob_hash, "small-file blob checksum mismatch");
     let small = decompress_exact(&bz, hdr.blob_raw_len, "small-file blob")?;
-    check_entries(&entries, hdr.image_len, small.len() as u64)?;
+    check_entries(&entries, &chunks, hdr.image_len, small.len() as u64)?;
     let mut bytes = hb;
     bytes.extend_from_slice(&tb);
     bytes.extend_from_slice(&ez);
@@ -607,6 +615,11 @@ mod tests {
             Box::new(|e| { e.kind = K_FILE; e.small = false; e.data_off = 8192; e.size = 8192 }),
             Box::new(|e| { e.kind = K_FILE; e.small = false; e.data_off = 100; e.size = 100 }),
             Box::new(|e| { e.kind = K_FILE; e.small = false; e.data_off = u64::MAX - 10; e.size = 100 }),
+            // inside the image, but in the middle of a btrpart
+            Box::new(|e| { e.kind = K_FILE; e.small = false; e.data_off = 4096; e.size = 100 }),
+            Box::new(|e| e.path = b".BTRPKG".to_vec()),
+            Box::new(|e| e.path = b".BTRPKG.sig".to_vec()),
+            Box::new(|e| e.xattrs = vec![(b"user.a=b".to_vec(), b"1".to_vec())]),
         ];
         for (i, f) in bad.iter().enumerate() {
             let mut e2 = ents.clone();
@@ -637,7 +650,11 @@ mod tests {
         for (i, f) in bad.iter().enumerate() {
             let mut c2 = chunks.clone();
             f(&mut c2);
-            let b = build_index(&ents, &small, &c2, image_len).unwrap();
+            // (assembled by hand: build_index checks the entries against the table)
+            let er = encode_entries(&ents);
+            let ez = zstd::bulk::compress(&er, 3).unwrap();
+            let bz = zstd::bulk::compress(&small, 3).unwrap();
+            let b = assemble(&c2, image_len, &ez, er.len() as u64, &bz, small.len() as u64);
             assert!(parse_index(&b).is_err(), "case {i} parsed");
         }
     }
