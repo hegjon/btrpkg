@@ -17,14 +17,29 @@ use std::time::Duration;
 
 pub enum Source {
     Dir(PathBuf),
-    /// base URL without trailing slash; `h2c`: HTTP/2 over plain http (prior knowledge)
-    Http { base: String, h2c: bool, parallel: usize },
+    /// base URL without trailing slash
+    Http { base: String, parallel: usize },
+}
+
+/// The HTTP version a URL is fetched with: `--http`, else HTTP/2 over https and HTTP/1.1 over
+/// http. H2c is HTTP/2 over plain http (prior knowledge): `--http h2` with an http:// URL.
+#[derive(PartialEq, Clone, Copy)]
+enum Proto { H1, H2c, H2, H3 }
+
+fn proto(base: &str) -> Proto {
+    match (options().version.as_deref(), base.starts_with("https://")) {
+        (Some("h1"), _) => Proto::H1,
+        (Some("h3"), true) => Proto::H3,
+        (Some("h2"), false) => Proto::H2c,
+        (_, true) => Proto::H2,
+        _ => Proto::H1,
+    }
 }
 
 /// Process-wide HTTP settings from the command line (`--http`, `--cacert`).
 #[derive(Default, Debug, Clone)]
 pub struct NetOptions {
-    /// "h1", "h2" or "h3"; None: HTTP/2 over https, HTTP/1.1 over http (h2c with --h2c)
+    /// "h1", "h2" or "h3"; None: HTTP/2 over https, HTTP/1.1 over http
     pub version: Option<String>,
     /// CA certificates to trust instead of the system's
     pub cainfo: Option<String>,
@@ -92,16 +107,6 @@ struct Req<'a> { rel: &'a str, max: usize, exact: Option<(usize, usize)> }
 /// How a request ended (after its retries).
 enum Got { Body(Vec<u8>), Missing, Failed(String) }
 
-/// Chunks a directory store doesn't have (store paths), from `get_many` on a directory.
-#[derive(Debug)]
-pub struct AbsentChunks(pub Vec<String>);
-impl std::fmt::Display for AbsentChunks {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{} chunks missing from the directory (first: {})", self.0.len(), self.0.first().map(|s| s.as_str()).unwrap_or("-"))
-    }
-}
-impl std::error::Error for AbsentChunks {}
-
 /// Read REL from directory store D: no symlinks anywhere below D, regular files only (the
 /// directory may have been written by a less trusted process).
 fn read_local(d: &std::path::Path, rel: &str) -> std::io::Result<Vec<u8>> {
@@ -158,12 +163,12 @@ impl Source {
                 for s in resolve(segs)? { p.push(s); }
                 Source::Dir(p)
             }
-            Source::Http { base, h2c, parallel } => {
+            Source::Http { base, parallel } => {
                 let after = base.find("://").map(|i| i + 3).unwrap_or(0);
                 let (origin, path) = match base[after..].find('/') { Some(i) => base.split_at(after + i), None => (base.as_str(), "") };
                 let segs = resolve(path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())?;
                 let base = if segs.is_empty() { origin.to_string() } else { format!("{origin}/{}", segs.join("/")) };
-                Source::Http { base, h2c: *h2c, parallel: *parallel }
+                Source::Http { base, parallel: *parallel }
             }
         })
     }
@@ -173,13 +178,10 @@ impl Source {
         match self { Source::Dir(d) => d.display().to_string(), Source::Http { base, .. } => base.clone() }
     }
 
-    pub fn parse(s: &str, h2c: bool, parallel: Option<usize>) -> Source {
+    pub fn parse(s: &str, parallel: Option<usize>) -> Source {
         if s.starts_with("http://") || s.starts_with("https://") {
             // HTTP/2 and 3 multiplex; HTTP/1.1 opens a connection per request in flight
-            let tls = s.starts_with("https://");
-            let h2c = h2c || (!tls && options().version.as_deref() == Some("h2"));
-            let h2 = match options().version.as_deref() { Some("h1") => false, Some(_) => true, None => h2c || tls };
-            Source::Http { base: s.trim_end_matches('/').to_string(), h2c, parallel: parallel.unwrap_or(if h2 { 64 } else { 8 }) }
+            Source::Http { base: s.trim_end_matches('/').to_string(), parallel: parallel.unwrap_or(if proto(s) == Proto::H1 { 8 } else { 64 }) }
         } else {
             // pacman's Server lines use file:// for local repositories
             Source::Dir(PathBuf::from(s.strip_prefix("file://").unwrap_or(s)))
@@ -187,16 +189,14 @@ impl Source {
     }
 
     fn easy(&self, rel: &str, max: usize) -> Result<Easy2<Collector>> {
-        let Source::Http { base, h2c, .. } = self else { unreachable!() };
+        let Source::Http { base, .. } = self else { unreachable!() };
         let mut e = Easy2::new(Collector { buf: Vec::new(), max, over: false });
         e.url(&format!("{base}/{rel}"))?;
-        let tls = base.starts_with("https://");
-        e.http_version(match (options().version.as_deref(), tls) {
-            (Some("h1"), _) => HttpVersion::V11,
-            (Some("h3"), true) => HttpVersion::V3,
-            _ if *h2c => HttpVersion::V2PriorKnowledge,
-            (_, true) => HttpVersion::V2TLS,
-            _ => HttpVersion::V11,
+        e.http_version(match proto(base) {
+            Proto::H1 => HttpVersion::V11,
+            Proto::H2c => HttpVersion::V2PriorKnowledge,
+            Proto::H2 => HttpVersion::V2TLS,
+            Proto::H3 => HttpVersion::V3,
         })?;
         if let Some(ca) = &options().cainfo { e.cainfo(ca)?; }
         e.pipewait(true)?;
@@ -244,12 +244,8 @@ impl Source {
     /// what is missing or too large) up to ATTEMPTS times; `done` gets each request's end, in no
     /// particular order. Transfers still running when this returns early are dropped (detached).
     fn transfer(&self, reqs: &[Req], st: &mut NetStats, mut done: impl FnMut(usize, Got) -> Result<()>) -> Result<()> {
-        let Source::Http { parallel, h2c, base } = self else { unreachable!() };
-        let multiplexed = match options().version.as_deref() {
-            Some("h1") => false,
-            Some(_) => true,
-            None => *h2c || base.starts_with("https://"),
-        };
+        let Source::Http { parallel, base } = self else { unreachable!() };
+        let multiplexed = proto(base) != Proto::H1;
         with_multi(|multi| {
             // HTTP/2 and 3: requests wait for the open connection (pipewait); another one is opened
             // only when it has no free stream (HTTP/3 servers hand out stream credit lazily:
@@ -323,7 +319,7 @@ impl Source {
                 let absent: Vec<String> = items.iter()
                     .filter(|(rel, _, _)| std::fs::symlink_metadata(d.join(rel)).is_err())
                     .map(|(rel, _, _)| rel.clone()).collect();
-                if !absent.is_empty() { return Err(AbsentChunks(absent).into()); }
+                ensure!(absent.is_empty(), "{} btrparts missing from {} (first: {})", absent.len(), d.display(), absent[0]);
                 for (b, chunk) in items.chunks(256).enumerate() {
                     let got = chunk.par_iter().enumerate().map(|(k, (rel, len, _))| -> Result<(usize, Vec<u8>)> {
                         let v = read_local(d, rel).with_context(|| format!("read {rel}"))?;

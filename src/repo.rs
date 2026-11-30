@@ -14,7 +14,7 @@ use super::*;
 use std::sync::Mutex;
 
 #[derive(Default, Debug)]
-pub(crate) struct RepoStats { pub packages: u64, pub converted: u64, pub unchanged: u64, pub failed: u64, pub missing: u64, pub dropped: u64, pub new_chunk_bytes: u64 }
+pub(crate) struct RepoStats { pub packages: u64, pub converted: u64, pub unchanged: u64, pub failed: u64, pub missing: u64, pub new_chunk_bytes: u64 }
 
 pub(crate) struct Desc { pub fields: Vec<(String, Vec<String>)> }
 
@@ -117,8 +117,6 @@ pub(crate) struct RepoOpts<'a> {
     pub key: Option<(&'a sign::SecretKey, &'a str)>,
     /// OpenPGP keyring for the packages' signatures; None skips the check.
     pub gpg_keyring: Option<PathBuf>,
-    pub drop_missing: bool,
-    pub small: u64,
     pub jobs: usize,
     /// read the database from here instead of DIR/REPO.db (a newer upstream database: DIR/REPO.db
     /// keeps serving the old one until the new one, with btrpkg data, replaces it)
@@ -158,24 +156,22 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
     // built on the first publish only (a run with nothing new reads no indexes)
     let reuse: std::sync::OnceLock<store::RawMap> = std::sync::OnceLock::new();
 
-    // what to do for each desc: Some(new desc text) or None (drop)
+    // the new text of each desc
     let work: Vec<usize> = ents.iter().enumerate().filter(|(_, (h, _))| h.path_bytes().ends_with(b"/desc")).map(|(i, _)| i).collect();
     // Packages are converted `o.jobs` at a time (each conversion holds its package in memory and
     // compresses its chunks on all cores).
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
-    let one = |i: usize| -> (usize, Option<Vec<u8>>) {
+    let one = |i: usize| -> (usize, Vec<u8>) {
         let mut d = Desc::parse(&String::from_utf8_lossy(&ents[i].1));
         let (Some(fname), Some(want)) = (d.get("%FILENAME%").map(str::to_string), d.get("%SHA256SUM%").map(str::to_string)) else {
-            return (i, Some(ents[i].1.clone()));
+            return (i, ents[i].1.clone());
         };
         st.lock().unwrap().packages += 1;
         let src = dir.join(&fname);
         if !src.exists() {
-            let mut s = st.lock().unwrap();
-            s.missing += 1;
-            if o.drop_missing { s.dropped += 1; return (i, None); }
-            return (i, Some(ents[i].1.clone()));
+            st.lock().unwrap().missing += 1;
+            return (i, ents[i].1.clone());
         }
         let name = fname.trim_end_matches(".pkg.tar.zst").trim_end_matches(".pkg.tar.xz").to_string();
         let r = (|| -> Result<(Hash, u64, bool)> {
@@ -190,7 +186,7 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
             ensure!(got == want, "{fname}: sha256 {got} doesn't match the database's {want}");
             if let Some(k) = &o.gpg_keyring { gpgv(k, &src)?; }
             // converting runs in parallel; publishing (reuse decisions, writes) one at a time
-            let (index, items) = build(&src, o.small)?;
+            let (index, items) = build(&src)?;
             let ps = {
                 let _g = publish_lock.lock().unwrap();
                 store::publish(&index, items, &name, dir, &parts, o.key, reuse.get_or_init(|| store::raw_map(&parts)))
@@ -214,7 +210,7 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
                 d.set_btrpkg(&[]);
             }
         }
-        (i, Some(d.render().into_bytes()))
+        (i, d.render().into_bytes())
     };
     std::thread::scope(|s| {
         for _ in 0..o.jobs.max(1) {
@@ -228,19 +224,10 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
     });
     let results = results.into_inner().unwrap();
 
-    // rewrite the database: same entries and order, changed descs, dropped packages left out
-    let mut drop_dirs = std::collections::HashSet::new();
-    for (i, r) in &results {
-        let p = ents[*i].0.path_bytes().into_owned();
-        match r {
-            Some(d) => ents[*i].1 = d.clone(),
-            None => { drop_dirs.insert(p[..p.len() - "desc".len()].to_vec()); }
-        }
-    }
+    // rewrite the database: same entries and order, changed descs
+    for (i, d) in results { ents[i].1 = d; }
     let mut b = tar::Builder::new(Vec::new());
     for (h, d) in &ents {
-        let p = h.path_bytes();
-        if drop_dirs.iter().any(|dd| p.starts_with(dd)) { continue; }
         let mut h = h.clone();
         h.set_size(d.len() as u64);
         h.set_cksum();

@@ -20,7 +20,7 @@ rx() { awk -v d="$DEV:" '$1==d{print $2}' /proc/net/dev; }
 clean() { for f in $(pacman --config $C -Sp --print-format "%f" $T); do rm -f $CACHE/${f%.pkg.tar.*}.pkg.btr $CACHE/${f%.pkg.tar.*}.pkg.btr.sig "$CACHE/$f" "$CACHE/$f.sig"; done; rm -rf $CACHE/download-btrpkg $CACHE/download-btrpkg.want; }
 conf() { # $1: extra lines for [options], $2: server lines for [omarchy], $3: "only" drops the others
   awk -v o="$1" -v s="$2" -v only="${3:-}" -v b="$BTRPKG" '
-    /^\[options\]/ {print; print "BtrPkgHelper = " b " --h2c"; if (o!="") print o; next}
+    /^\[options\]/ {print; print "BtrPkgHelper = " b " --http h2"; if (o!="") print o; next}
     /^\[omarchy\]/ {print; if (s!="") print s; inrepo=1; next}
     /^\[/ {inrepo=0}
     inrepo && /^Server/ {if (only=="") print; next}

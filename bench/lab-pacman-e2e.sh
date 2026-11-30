@@ -25,7 +25,7 @@ exec > >(tee -a $OUT/log) 2>&1
 if [[ -n ${REPOS:-} ]]; then
   cp $CONF $OUT/pacman-stock.conf; printf '%b\n' "$REPOS" >> $OUT/pacman-stock.conf; CONF=$OUT/pacman-stock.conf
 fi
-{ cat $CONF | sed "/^\[options\]/a BtrPkgHelper = $BTRPKG --h2c"; } > $BCONF
+{ cat $CONF | sed "/^\[options\]/a BtrPkgHelper = $BTRPKG --http h2"; } > $BCONF
 CACHE=$(pacman-conf --config $CONF CacheDir | head -1)
 part=$(lsblk -sno NAME,TYPE $(findmnt -no SOURCE / | sed 's/\[.*//') | awk '$2=="part"{gsub(/[^a-zA-Z0-9]/,"",$1); print $1; exit}')
 written() { awk '{print $7*512}' /sys/class/block/$part/stat; }
@@ -70,8 +70,6 @@ run() { # $1 scenario $2 round
   w0=$(written); u0=$(used); a=$(now)
   if [[ $1 == stock ]]; then
     /usr/bin/pacman --config $CONF -S --noconfirm "${T[@]}" > $OUT/$1-$2.out 2>&1; ok=$?
-  elif [[ $1 == pacbtr ]]; then
-    pacbtr --config $CONF --h2c --no-snapshot "${T[@]}" > $OUT/$1-$2.out 2>&1; ok=$?
   else
     $PACBTR --config $BCONF -S --noconfirm "${T[@]}" > $OUT/$1-$2.out 2>&1; ok=$?
   fi
@@ -87,7 +85,7 @@ run() { # $1 scenario $2 round
   clean_cache; sync
 }
 printf 'scenario\tround\texit\tseconds\twritten\tspace\tqkk_altered\tbtr_cache_files\n' | tee $OUT/results.tsv
-# scenarios: stock (pacman), btr (patched pacman with BtrPkgHelper), pacbtr (iteration 1)
+# scenarios: stock (pacman), btr (patched pacman with BtrPkgHelper)
 read -ra SC <<< "${SCEN:-stock btr}"
 for r in $(seq 1 $ROUNDS); do
   for k in $(seq 0 $(( ${#SC[@]} - 1 ))); do run ${SC[$(( (k + r - 1) % ${#SC[@]} ))]} $r; done

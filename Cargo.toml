@@ -2,7 +2,7 @@
 name = "btrpkg"
 version = "0.0.1"
 edition = "2021"
-description = "Spike: pacman packages whose file data is stored as btrfs compressed extents"
+description = "pacman packages whose file data is stored as btrfs compressed extents (btrparts)"
 license = "MIT"
 
 [dependencies]

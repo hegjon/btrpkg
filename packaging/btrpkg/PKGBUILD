@@ -57,8 +57,6 @@ check() {
 package() {
   cd "$_name"
   install -Dm755 target/release/btrpkg "$pkgdir/usr/bin/btrpkg"
-  # pacbtr: the iteration-1 upgrade command, the same binary under another name
-  ln "$pkgdir/usr/bin/btrpkg" "$pkgdir/usr/bin/pacbtr"
   install -Dm644 -t "$pkgdir/usr/lib/systemd/system" \
     "$srcdir/btrpkg-cache-clean.service" "$srcdir/btrpkg-cache-clean.timer"
   # signify public keys of trusted repositories: packaged keys here, local ones in /etc/btrpkg/keys

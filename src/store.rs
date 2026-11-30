@@ -1,4 +1,4 @@
-//! Content-addressed store: `btrpkg publish` and `btrpkg pull`. A btrpart is one table entry
+//! Content-addressed store: publishing (`convert`, `repo-update`) and `pull`. A btrpart is one table entry
 //! of an index (the code calls it a chunk): up to 128 KiB of one file's data, stored the way
 //! btrfs stores an extent (a zstd frame it can take as an encoded extent, or raw).
 //!
@@ -383,12 +383,9 @@ fn read_installed_path(p: &Path, off: u64, data_len: u64, len: u32) -> Option<(F
 }
 
 pub(crate) struct PullOpts<'a> {
-    pub use_encoded: bool,
     /// an installed root to take unchanged data from (the package's older version, however it was
     /// installed)
     pub installed: Option<&'a Path>,
-    /// decode every downloaded chunk and check its unencoded hash too
-    pub verify_data: bool,
     /// fsync the cache file before renaming it into place (a caller placing many packages syncs
     /// the filesystem once instead)
     pub fsync: bool,
@@ -407,7 +404,7 @@ pub(crate) struct PullOpts<'a> {
 
 impl Default for PullOpts<'_> {
     fn default() -> Self {
-        PullOpts { use_encoded: true, installed: None, verify_data: false, fsync: true, before_fetch: None,
+        PullOpts { installed: None, fsync: true, before_fetch: None,
             plan_only: false, progress: false, parts: net::DEFAULT_PARTS }
     }
 }
@@ -509,7 +506,7 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
             }
             let _ = fs::remove_file(&j.tmp);
             let out = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&j.tmp)?;
-            if o.use_encoded { set_nocomp(&out); }
+            set_nocomp(&out);
             j.out = Some(out);
             plans.push(plan);
         }
@@ -597,12 +594,11 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
             }
         }
         let framed: Vec<(usize, Chunk, Vec<u8>)> = tails.into_par_iter().map(|(j, c, d)| -> Result<(usize, Chunk, Vec<u8>)> {
-            if !o.use_encoded { return Ok((j, Chunk { compression: COMP_NONE, encoded_len: c.unencoded_len, stored: c.raw, ..c }, d)); }
             let (comp, b) = frame(d)?;
             let stored = if comp == COMP_NONE { c.raw } else { sha256(&b) };
             Ok((j, Chunk { compression: comp, encoded_len: b.len() as u32, stored, ..c }, b))
         }).collect::<Result<_>>()?;
-        let mut w = ChunkWriter::new(o.use_encoded)?;
+        let mut w = ChunkWriter::new()?;
         for (j, c, d) in framed {
             jobs[j].st.installed_chunks += 1;
             jobs[j].st.installed_bytes += c.unencoded_len as u64;
@@ -637,7 +633,7 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
             batch.par_iter().try_for_each(|(k, d)| {
                 let (j, i) = missing[*k];
                 let c = &jobs[j].idx.chunks[i];
-                if o.verify_data { check_chunk_full(i, c, d) } else { check_chunk(i, c, d) }.with_context(|| jobs[j].item.name.to_string())
+                check_chunk(i, c, d).with_context(|| jobs[j].item.name.to_string())
             })?;
             for (k, d) in batch {
                 let (j, i) = missing[k];
@@ -655,7 +651,6 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
         if let Some(j) = jobs.first_mut() { (j.st.encoded_chunks, j.st.raw_chunks, j.st.fallback_chunks) = (w.encoded_chunks, w.raw_chunks, w.fallback_chunks); }
         for j in jobs.iter_mut() {
             let Some(out) = j.out.as_ref() else { continue };
-            // Same cache-file layout as `fetch`, so `install` works unchanged.
             out.write_all_at(j.item.ib, 0)?;
             out.set_len(j.idx.hdr.cache_len())?;
             if o.fsync { out.sync_all()?; }

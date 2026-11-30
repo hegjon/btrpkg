@@ -21,7 +21,6 @@ mod net;
 mod repo;
 mod sign;
 mod store;
-mod upgrade;
 
 use format::*;
 
@@ -32,6 +31,10 @@ use format::*;
 /// slower, on every lab machine; bench/results/zstd-level-read-20261122), and stores 5.5% less
 /// than level 3.
 const LEVEL: i32 = 12;
+
+/// Files of at most this many bytes go in the index's small-file blob. A constant like LEVEL:
+/// another value would give another index for the same package.
+pub(crate) const SMALL_MAX: u64 = 4096;
 
 /// One btrfs-readable zstd frame for a 4 KiB-aligned chunk of at most 128 KiB
 /// (window <= 128 KiB, no checksum, no dictionary ID). Stays raw unless the
@@ -66,9 +69,9 @@ fn package_reader(input: &Path) -> Result<Box<dyn Read>> {
 }
 
 /// A package archive's index and btrparts (in table order), made in memory: files of
-/// `small_max` bytes or less go in the blob, identical contents are stored once, large files are
+/// SMALL_MAX bytes or less go in the blob, identical contents are stored once, large files are
 /// cut into btrparts of at most 128 KiB, each a zstd frame btrfs can read (or raw).
-pub(crate) fn build(input: &Path, small_max: u64) -> Result<(Vec<u8>, Vec<(Chunk, Vec<u8>)>)> {
+pub(crate) fn build(input: &Path) -> Result<(Vec<u8>, Vec<(Chunk, Vec<u8>)>)> {
     let mut ar = tar::Archive::new(package_reader(input)?);
     let mut entries = Vec::new();
     let mut small = Vec::new();
@@ -129,7 +132,7 @@ pub(crate) fn build(input: &Path, small_max: u64) -> Result<(Vec<u8>, Vec<(Chunk
                     e.data_off = off;
                     stats.dedup_files += 1;
                     stats.dedup_bytes += e.size;
-                } else if e.size <= small_max {
+                } else if e.size <= SMALL_MAX {
                     e.small = true;
                     e.data_off = small.len() as u64;
                     small.extend_from_slice(&data);
@@ -177,9 +180,9 @@ pub(crate) fn pkg_stem(input: &Path) -> Result<String> {
 }
 
 /// Convert a package file into STORE: NAME.btrpkg (signed with `key`) and its btrparts in `parts`.
-pub(crate) fn convert(input: &Path, store: &Path, parts: &Path, key: Option<(&sign::SecretKey, &str)>, reuse: &store::RawMap, small_max: u64) -> Result<(String, store::PublishStats)> {
+pub(crate) fn convert(input: &Path, store: &Path, parts: &Path, key: Option<(&sign::SecretKey, &str)>, reuse: &store::RawMap) -> Result<(String, store::PublishStats)> {
     let name = pkg_stem(input)?;
-    let (index, items) = build(input, small_max)?;
+    let (index, items) = build(input)?;
     Ok((name.clone(), store::publish(&index, items, &name, store, parts, key, reuse)?))
 }
 
@@ -256,11 +259,11 @@ fn set_nocomp(f: &File) {
 // ---------------------------------------------------------------- cache files
 
 /// Writes one checked chunk into a cache file at `off`: zstd frames as encoded extents (or
-/// decompressed when encoded writes are unavailable), raw chunks as plain data.
+/// decompressed when the first encoded write fails: not root, not btrfs), raw chunks as plain data.
 struct ChunkWriter { encoded_ok: bool, encoded_chunks: u64, encoded_bytes: u64, raw_chunks: u64, raw_bytes: u64, fallback_chunks: u64, fallback_bytes: u64, dctx: zstd::bulk::Decompressor<'static> }
 impl ChunkWriter {
-    fn new(use_encoded: bool) -> Result<ChunkWriter> {
-        Ok(ChunkWriter { encoded_ok: use_encoded, encoded_chunks: 0, encoded_bytes: 0, raw_chunks: 0, raw_bytes: 0, fallback_chunks: 0, fallback_bytes: 0, dctx: zstd::bulk::Decompressor::new()? })
+    fn new() -> Result<ChunkWriter> {
+        Ok(ChunkWriter { encoded_ok: true, encoded_chunks: 0, encoded_bytes: 0, raw_chunks: 0, raw_bytes: 0, fallback_chunks: 0, fallback_bytes: 0, dctx: zstd::bulk::Decompressor::new()? })
     }
     fn write(&mut self, out: &File, off: u64, c: &Chunk, data: &[u8]) -> Result<()> {
         if c.compression == COMP_NONE {
@@ -295,7 +298,7 @@ pub(crate) fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Open a cache file made by `fetch` or `pull`: the index is checked, and the file must
+/// Open a cache file made by `pull` or `pull-ids`: the index is checked, and the file must
 /// have exactly the length the index says.
 pub(crate) fn open_cache(p: &Path) -> Result<(Index, File)> {
     let file = File::open(p).with_context(|| format!("open {}", p.display()))?;
@@ -303,7 +306,7 @@ pub(crate) fn open_cache(p: &Path) -> Result<(Index, File)> {
     file.read_exact_at(&mut hb, 0).context("truncated header")?;
     let hdr = Header::decode(&hb)?;
     let len = file.metadata()?.len();
-    ensure!(len == hdr.cache_len(), "{} is not a btrpkg cache file (fetch or pull it first)", p.display());
+    ensure!(len == hdr.cache_len(), "{} is not a btrpkg cache file (pull it first)", p.display());
     let mut b = vec![0u8; hdr.index_len() as usize];
     file.read_exact_at(&mut b, 0)?;
     Ok((parse_index(&b)?, file))
@@ -316,13 +319,13 @@ pub(crate) struct InstallStats { files: u64, cloned_files: u64, cloned_bytes: u6
 
 /// Place a package's entries under ROOT from a cache file (see fsx.rs for how paths are resolved:
 /// never through a symlink, never outside ROOT).
-pub(crate) fn install(cache: &Path, root: &Path, force_copy: bool) -> Result<InstallStats> {
+pub(crate) fn install(cache: &Path, root: &Path) -> Result<InstallStats> {
     let (idx, file) = open_cache(cache)?;
     let image_base = idx.hdr.image_base();
     let r = fsx::Root::open(root)?;
     let mut st = InstallStats::default();
     let mut dirs = Vec::new();
-    let mut can_clone = !force_copy;
+    let mut can_clone = true;
     for e in &idx.entries {
         // pacman's metadata files live in the package root and are not installed
         if !e.path.contains(&b'/') && e.path.starts_with(b".") { continue; }
@@ -437,33 +440,32 @@ fn signed_message(p: &Path) -> Result<Vec<u8>> {
 }
 
 const USAGE: &str = "usage:
-  btrpkg convert [--key NAME.sec] [--parts REL] [--small N] IN.pkg.tar.* STORE
+  btrpkg convert [--key NAME.sec] [--parts REL] IN.pkg.tar.* STORE
       (writes STORE/NAME.btrpkg, its .sig with --key, and the btrparts into REL (default
        pkg), relative to STORE)
-  btrpkg install [--copy] CACHE ROOT
+  btrpkg install CACHE ROOT
   btrpkg info FILE
   btrpkg dump FILE                        (the parsed index as text, to compare with other readers)
   btrpkg keygen NAME                      (writes NAME.sec and NAME.pub)
   btrpkg sign --key NAME.sec FILE         (writes FILE.sig: over the index header of a .btrpkg or
                                           .pkg.btr, over the whole file of a .btrdb)
   btrpkg verify [--keys DIR]... FILE      (checks FILE.sig the same way)
-  btrpkg pull [TRUST] [--no-encoded] [--verify-data] [--no-fsync] [--h2c] [--parallel N] [--installed ROOT] [--parts REL] DIR|URL NAME CACHE
-  btrpkg pull-ids [--h2c] [--parallel N] [--installed ROOT] DIR|URL CACHEDIR NAME=IDHEX...
+  btrpkg pull [TRUST] [--no-fsync] [--parallel N] [--installed ROOT] [--parts REL] DIR|URL NAME CACHE
+  btrpkg pull-ids [--parallel N] [--installed ROOT] [--parts REL] DIR|URL CACHEDIR NAME=IDHEX...
       (for package managers: every NAME's index must have the header ID IDHEX; all packages share
        one download queue; writes CACHEDIR/NAME.pkg.btr, and NAME.pkg.btr.sig when the server
        has a signature; one syncfs at the end)
-  btrpkg fetch-ids [--landlock] [--progress] [--installed ROOT] [--cachedir DIR] [--want FILE | --index-only [--skip-missing]] [--parts REL] --server URL... DIR NAME=IDHEX...
-      (the unprivileged, network half of pull-ids: indexes and the chunks that can't come from
-       the machine into the directory store DIR; servers tried in order; --landlock: write only
-       to DIR, run nothing. The other half: pull-ids [--missing-to FILE] [--consume] ... DIR CACHEDIR ...,
-       which exits 3 and lists the chunks DIR lacks if a local file didn't check out, and with
-       --consume removes DIR after success. For package managers: fetch-ids --index-only (with
-       --skip-missing a package no server has an index for is left out: no DIR/NAME.btrpkg,
-       the caller downloads its package file instead), then
-       pull-ids --fetch-via FILE, which hashes and reuses local data, lists exactly the missing
-       chunks in FILE, prints fetch N BYTES and waits for go on stdin while the caller runs
-       fetch-ids --want FILE. pull-ids --plan checks local data the same way, writes nothing and
-       prints need NAME CHUNK_BYTES INDEX_BYTES per package: the download size)
+  btrpkg fetch-ids [--landlock] [--progress] [--want FILE | --index-only [--skip-missing]] [--parts REL] --server URL... DIR NAME=IDHEX...
+      (the unprivileged, network half of pull-ids: into the directory store DIR; servers tried
+       in order; --landlock: write only to DIR, run nothing. A package manager runs
+       fetch-ids --index-only (with --skip-missing a package no server has an index for is left
+       out: no DIR/NAME.btrpkg, the caller downloads its package file instead), then
+       pull-ids [--consume] --fetch-via FILE DIR CACHEDIR ..., which hashes and reuses local
+       data, lists exactly the missing btrparts in FILE, prints fetch N BYTES and waits for go
+       on stdin while the caller runs fetch-ids --want FILE; --consume removes DIR after
+       success. pull-ids --plan checks local data the same way, writes nothing and prints
+       need NAME BTRPART_BYTES INDEX_BYTES per package: the download size. Without --want and
+       --index-only fetch-ids fetches every btrpart of the packages)
   btrpkg cache-clean [--keep N] [--dry-run] CACHEDIR
       (keep the newest N versions (default 3) of every package's NAME.pkg.btr cache file, like
        paccache -rk N)
@@ -473,10 +475,9 @@ const USAGE: &str = "usage:
        package's current version, anything newer, and N-1 older ones (default 2: current +
        previous); remove the other indexes and package files, then the btrparts no kept index
        names. Nothing younger than --min-age (default 3600) goes; busy mirror locks stop it.
-  btrpkg upgrade [--config FILE] [--root DIR] [--keys DIR]... [--no-snapshot] [--dry-run] [--list] [--h2c] [PKG...]
-      (the same as: pacbtr [options] [PKG...])
-  btrpkg repo-update [--key NAME.sec] [--gpg-keyring FILE | --no-gpg] [--drop-missing] [--keep-going] [--parts REL] [--db-in FILE] [--jobs N] [--small N] DIR REPO
-NET (pull, pull-ids, upgrade): --http h1|h2|h3 (h2 over http:// is h2c), --cacert FILE
+  btrpkg repo-update [--key NAME.sec] [--gpg-keyring FILE | --no-gpg] [--keep-going] [--parts REL] [--db-in FILE] [--jobs N] DIR REPO
+NET (pull, pull-ids, fetch-ids): --http h1|h2|h3 (h2 over http:// is h2c, HTTP/2 without TLS),
+       --cacert FILE
 TRUST: --id HEX (expected header ID) | --sig FILE [--keys DIR]... (default: the store's
        NAME.btrpkg.sig, keys from /etc/btrpkg/keys and /usr/share/btrpkg/keys) | --unverified";
 
@@ -484,7 +485,7 @@ TRUST: --id HEX (expected header ID) | --sig FILE [--keys DIR]... (default: the 
 /// header IDs in its database); signatures are saved for the caller to check.
 fn pull_ids(s: &str, parts: &str, cdir: &Path, pkgs: &[&str], flags: &[&str], parallel: Option<usize>, installed: Option<&Path>, fetch_via: Option<&Path>) -> Result<()> {
     ensure!(!pkgs.is_empty(), "pull-ids needs at least one NAME=IDHEX");
-    let src = net::Source::parse(s, flags.contains(&"--h2c"), parallel);
+    let src = net::Source::parse(s, parallel);
     let mut ns = net::NetStats::default();
     let mut got: Vec<(String, Vec<u8>, Option<String>, PathBuf, sign::Trust)> = Vec::new();
     let ids: Vec<(String, Hash)> = pkgs.iter().map(|p| parse_name_id(p)).collect::<Result<_>>()?;
@@ -493,8 +494,7 @@ fn pull_ids(s: &str, parts: &str, cdir: &Path, pkgs: &[&str], flags: &[&str], pa
         let (ib, sig) = r?;
         got.push((name.clone(), ib, sig, cdir.join(store::cache_rel(name)), sign::Trust::Id(*id)));
     }
-    let o = store::PullOpts { use_encoded: !flags.contains(&"--no-encoded"), installed,
-        verify_data: flags.contains(&"--verify-data"), fsync: false, before_fetch: None, plan_only: flags.contains(&"--plan"), progress: flags.contains(&"--progress"), parts };
+    let o = store::PullOpts { installed, fsync: false, before_fetch: None, plan_only: flags.contains(&"--plan"), progress: flags.contains(&"--progress"), parts };
     // --fetch-via FILE: after all local reuse, list the chunks still missing in FILE, say
     // "fetch N BYTES" on stdout and wait for "go" on stdin while the caller has another
     // (unprivileged) process put them into the directory source
@@ -594,14 +594,9 @@ fn sec_key(p: Option<&PathBuf>) -> Result<Option<(sign::SecretKey, String)>> {
 }
 
 fn main() -> Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // `pacbtr ARGS` is `btrpkg upgrade ARGS`
-    if std::env::args().next().is_some_and(|a| a.rsplit('/').next() == Some("pacbtr")) { args.insert(0, "upgrade".into()); }
-    let mut conf: PathBuf = "/etc/pacman.conf".into();
-    let mut root: PathBuf = "/".into();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut flags: Vec<&str> = vec![];
     let mut pos: Vec<&str> = vec![];
-    let mut small_max = 4096u64;
     let mut key: Option<PathBuf> = None;
     let mut gpg_keyring: Option<PathBuf> = Some("/etc/pacman.d/gnupg/pubring.gpg".into());
     let mut db_in: Option<PathBuf> = None;
@@ -611,9 +606,7 @@ fn main() -> Result<()> {
     let mut netopt = net::NetOptions::default();
     let mut servers: Vec<String> = Vec::new();
     let mut parts: Option<String> = None;
-    let mut cachedir: Option<PathBuf> = None;
     let mut want: Option<PathBuf> = None;
-    let mut missing_to: Option<PathBuf> = None;
     let mut keep: usize = 3;
     let mut keep_given = false;
     let mut min_age: u64 = 3600;
@@ -623,7 +616,6 @@ fn main() -> Result<()> {
     while let Some(a) = it.next() {
         let mut val = |n: &str| it.next().with_context(|| format!("{n} needs a value")).cloned();
         match a.as_str() {
-            "--small" => small_max = val("--small")?.parse()?,
             "--key" => key = Some(val("--key")?.into()),
             "--id" => trust.id = Some(val("--id")?),
             "--sig" => trust.sig = Some(val("--sig")?.into()),
@@ -641,14 +633,10 @@ fn main() -> Result<()> {
             "--keep" => { keep = val("--keep")?.parse()?; keep_given = true; }
             "--min-age" => min_age = val("--min-age")?.parse()?,
             "--fetch-via" => fetch_via = Some(val("--fetch-via")?.into()),
-            "--cachedir" => cachedir = Some(val("--cachedir")?.into()),
             "--want" => want = Some(val("--want")?.into()),
-            "--missing-to" => missing_to = Some(val("--missing-to")?.into()),
             "--cacert" => netopt.cainfo = Some(val("--cacert")?),
-            "--config" => conf = val("--config")?.into(),
-            "--root" => root = val("--root")?.into(),
             "-h" | "--help" => { println!("{USAGE}"); return Ok(()); }
-            "--keep-going" | "--no-encoded" | "--copy" | "--h2c" | "--drop-missing" | "--no-snapshot" | "--dry-run" | "--list" | "--verify-data" | "--no-fsync" | "--progress" | "--landlock" | "--consume" | "--index-only" | "--skip-missing" | "--plan" => flags.push(a.as_str()),
+            "--keep-going" | "--dry-run" | "--no-fsync" | "--progress" | "--landlock" | "--consume" | "--index-only" | "--skip-missing" | "--plan" => flags.push(a.as_str()),
             s if s.starts_with('-') && s.len() > 1 => bail!("unknown option {s}\n{USAGE}"),
             s => pos.push(s),
         }
@@ -658,12 +646,12 @@ fn main() -> Result<()> {
         ["convert", i, s] => {
             let k = sec_key(key.as_ref())?;
             let pdir = parts_dir(Path::new(s), parts.as_deref().unwrap_or(net::DEFAULT_PARTS))?;
-            convert(Path::new(i), Path::new(s), &pdir, k.as_ref().map(|(k, n)| (k, n.as_str())), &store::raw_map(&pdir), small_max).map(|(name, st)| {
+            convert(Path::new(i), Path::new(s), &pdir, k.as_ref().map(|(k, n)| (k, n.as_str())), &store::raw_map(&pdir)).map(|(name, st)| {
                 eprintln!("convert: {st:?}");
                 println!("{name}\t{} btrparts, {} new ({} bytes), index {} bytes", st.chunks, st.new_chunks, st.new_bytes, st.index_bytes);
             })
         }
-        ["install", c, r] => install(Path::new(c), Path::new(r), flags.contains(&"--copy")).map(|st| eprintln!("install: {st:?}")),
+        ["install", c, r] => install(Path::new(c), Path::new(r)).map(|st| eprintln!("install: {st:?}")),
         ["info", p] => info(Path::new(p)),
         ["dump", p] => dump(Path::new(p)),
         ["keygen", n] => sign::keygen(Path::new(n)).map(|k| println!("key {} -> {n}.sec, {n}.pub", sign::hex8(&k))),
@@ -683,12 +671,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["pull", s, n, c] => {
-            let src = net::Source::parse(s, flags.contains(&"--h2c"), parallel);
+            let src = net::Source::parse(s, parallel);
             let mut ns = net::NetStats::default();
             let (ib, sig) = store::fetch_index(&src, n, &mut ns)?;
             let t = trust.resolve(sig)?;
-            let o = store::PullOpts { use_encoded: !flags.contains(&"--no-encoded"), installed: installed.as_deref(),
-                verify_data: flags.contains(&"--verify-data"), fsync: !flags.contains(&"--no-fsync"), before_fetch: None, plan_only: false, progress: false,
+            let o = store::PullOpts { installed: installed.as_deref(), fsync: !flags.contains(&"--no-fsync"), before_fetch: None, plan_only: false, progress: false,
                 parts: parts.as_deref().unwrap_or(net::DEFAULT_PARTS) };
             store::pull_index(&src, n, &ib, Path::new(c), &t, &o, ns).map(|st| {
                 eprintln!("pull: {st:?}");
@@ -696,12 +683,6 @@ fn main() -> Result<()> {
             })
         }
         ["pull-ids", s, cdir, pkgs @ ..] => match pull_ids(s, parts.as_deref().unwrap_or(net::DEFAULT_PARTS), Path::new(cdir), pkgs, &flags, parallel, installed.as_deref(), fetch_via.as_deref()) {
-            Err(e) if missing_to.is_some() && e.downcast_ref::<net::AbsentChunks>().is_some() => {
-                let a = e.downcast_ref::<net::AbsentChunks>().unwrap();
-                fs::write(missing_to.as_ref().unwrap(), a.0.join("\n") + "\n")?;
-                eprintln!("btrpkg: {a}; listed in {}", missing_to.as_ref().unwrap().display());
-                std::process::exit(3);
-            }
             Ok(()) if flags.contains(&"--consume") => {
                 // the download directory was only input; remove_dir_all doesn't follow symlinks
                 let d = Path::new(s);
@@ -721,29 +702,19 @@ fn main() -> Result<()> {
             let dir = Path::new(dir);
             if flags.contains(&"--landlock") { fetchids::landlock_writes_to(dir)?; }
             ensure!(!servers.is_empty(), "fetch-ids needs --server URL (repeat for more, tried in order)");
-            let srcs: Vec<net::Source> = servers.iter().map(|s| net::Source::parse(s, flags.contains(&"--h2c"), parallel)).collect();
+            let srcs: Vec<net::Source> = servers.iter().map(|s| net::Source::parse(s, parallel)).collect();
             let ids = pkgs.iter().map(|p| parse_name_id(p)).collect::<Result<Vec<_>>>()?;
             let w = match &want { Some(p) => Some(fs::read_to_string(p)?.lines().filter(|l| !l.is_empty()).map(String::from).collect()), None => None };
-            let o = fetchids::FetchOpts { installed: installed.as_deref(), cachedir: cachedir.as_deref(), want: w, progress: flags.contains(&"--progress"),
+            let o = fetchids::FetchOpts { want: w, progress: flags.contains(&"--progress"),
                 index_only: flags.contains(&"--index-only"), skip_missing: flags.contains(&"--skip-missing"), parts: parts.as_deref().unwrap_or(net::DEFAULT_PARTS) };
             fetchids::fetch_ids(&srcs, dir, &ids, &o)
         }
         ["repo-update", d, r] => {
             let k = sec_key(key.as_ref())?;
-            let o = repo::RepoOpts { key: k.as_ref().map(|(k, n)| (k, n.as_str())), gpg_keyring, drop_missing: flags.contains(&"--drop-missing"),
-                small: small_max, jobs, db_in: db_in.clone(), parts: parts.clone().unwrap_or_else(|| repo::DEFAULT_REPO_PARTS.to_string()) };
+            let o = repo::RepoOpts { key: k.as_ref().map(|(k, n)| (k, n.as_str())), gpg_keyring, jobs, db_in: db_in.clone(), parts: parts.clone().unwrap_or_else(|| repo::DEFAULT_REPO_PARTS.to_string()) };
             let st = repo::repo_update(Path::new(d), r, &o)?;
             eprintln!("repo-update: {st:?}");
             ensure!(st.failed == 0 || flags.contains(&"--keep-going"), "{} packages failed (left to pacman)", st.failed);
-            Ok(())
-        }
-        ["upgrade", pkgs @ ..] => {
-            let o = upgrade::UpgradeOpts { conf, root, keys: trust.keys.clone(), snapshot: !flags.contains(&"--no-snapshot"), h2c: flags.contains(&"--h2c"),
-                parallel, dry_run: flags.contains(&"--dry-run"), list_only: flags.contains(&"--list"), use_encoded: !flags.contains(&"--no-encoded"),
-                fail_after: std::env::var("BTRPKG_FAIL_AFTER").ok().and_then(|v| v.parse().ok()) };
-            let t0 = std::time::Instant::now();
-            let st = upgrade::upgrade(&pkgs.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &o)?;
-            eprintln!("upgrade: {st:?} in {:.2} s", t0.elapsed().as_secs_f64());
             Ok(())
         }
         _ => bail!("{USAGE}"),
@@ -860,7 +831,7 @@ mod tests {
 
     /// Convert SRC into STORE (btrparts in PARTS); the package's name.
     fn conv_parts(src: &Path, store: &Path, parts: &Path) -> (String, store::PublishStats) {
-        convert(src, store, parts, None, &store::raw_map(parts), 4096).unwrap()
+        convert(src, store, parts, None, &store::raw_map(parts)).unwrap()
     }
     /// Convert SRC into STORE, btrparts inside it.
     fn conv(src: &Path, store: &Path) -> store::PublishStats {
@@ -980,17 +951,17 @@ mod tests {
 
     #[test]
     fn btrparts_paths() {
-        let base = |s: net::Source| match s { net::Source::Http { base, .. } => base, net::Source::Dir(d) => d.display().to_string() };
-        let h = net::Source::parse("http://h:1/omarchy/x86_64/", false, None);
+        let base = |s: net::Source| s.describe();
+        let h = net::Source::parse("http://h:1/omarchy/x86_64/", None);
         assert_eq!(base(h.parts("../pkg").unwrap()), "http://h:1/omarchy/pkg");
         assert_eq!(base(h.parts("pkg").unwrap()), "http://h:1/omarchy/x86_64/pkg");
         assert_eq!(base(h.parts("./a/../pkg/").unwrap()), "http://h:1/omarchy/x86_64/pkg");
-        let a = net::Source::parse("https://m/arch/core/os/x86_64", false, None);
+        let a = net::Source::parse("https://m/arch/core/os/x86_64", None);
         assert_eq!(base(a.parts("../../../pkg").unwrap()), "https://m/arch/pkg");
         for bad in ["../../../x", "/abs", "http://evil/x", "", "a?b", "a#b", "a%2e", "a b", "a\\b"] {
             assert!(h.parts(bad).is_err(), "{bad:?} accepted");
         }
-        assert_eq!(base(net::Source::parse("file:///srv/repo/x86_64", false, None).parts("../pkg").unwrap()), "/srv/repo/pkg");
+        assert_eq!(base(net::Source::parse("file:///srv/repo/x86_64", None).parts("../pkg").unwrap()), "/srv/repo/pkg");
     }
 
     #[test]
@@ -1017,7 +988,7 @@ mod tests {
             let st = store::pull(&net::Source::Dir(d.to_path_buf()), "s-1-1", &c, &U, &o).unwrap();
             assert!(st.fetched_chunks > 0, "{st:?}");
             let root = t.0.join(format!("root-{}", d.file_name().unwrap().to_string_lossy()));
-            install(&c, &root, false).unwrap();
+            install(&c, &root).unwrap();
         }
         // without the field's path the btrparts aren't found
         let o2 = store::PullOpts { parts: net::DEFAULT_PARTS, ..o };
@@ -1036,7 +1007,7 @@ mod tests {
         let p = pull_dir(&store, "p-1-1", &cache, &U).unwrap();
         assert!(p.fetched_chunks > 0);
         let root = t.0.join("root");
-        let ist = install(&cache, &root, false).unwrap();
+        let ist = install(&cache, &root).unwrap();
         assert_eq!((ist.files, ist.hardlinks, ist.symlinks, ist.dirs), (6, 1, 1, 4));
         check_tree(&root, &s);
         // the large file is deduplicated: one copy in the image
@@ -1049,9 +1020,9 @@ mod tests {
             assert_eq!(frame(plain).unwrap().1, d);
         }
         // install refuses anything that isn't a cache file
-        assert!(install(&store.join("p-1-1.btrpkg"), &t.0.join("root-x"), false).is_err());
+        assert!(install(&store.join("p-1-1.btrpkg"), &t.0.join("root-x")).is_err());
         // convert wants a package file name
-        assert!(convert(&t.0.join("p.tar"), &store, &store.join("pkg"), None, &store::RawMap::new(), 4096).is_err());
+        assert!(convert(&t.0.join("p.tar"), &store, &store.join("pkg"), None, &store::RawMap::new()).is_err());
     }
 
     #[test]
@@ -1150,7 +1121,7 @@ mod tests {
             ("hardlink-to-symlink", vec![("usr", D, 0o755, b"", None), ("usr/s", S, 0o777, b"", Some(o.as_str())), ("usr/h", L, 0o644, b"", Some("usr/s"))]),
         ] {
             let src = make_tar(&t.0, n, &ents);
-            assert!(convert(&src, &t.0.join("store"), &t.0.join("store/pkg"), None, &store::RawMap::new(), 4096).is_err(), "{n}: converted");
+            assert!(convert(&src, &t.0.join("store"), &t.0.join("store/pkg"), None, &store::RawMap::new()).is_err(), "{n}: converted");
         }
         // through symlinks already on disk: refused by install, nothing outside changed, no
         // temporary file left
@@ -1164,7 +1135,7 @@ mod tests {
         fs::create_dir_all(root.join("usr")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("usr/evil")).unwrap();
         let mode_before = fs::metadata(&outside).unwrap().permissions().mode();
-        let e = install(&cache, &root, false).unwrap_err();
+        let e = install(&cache, &root).unwrap_err();
         assert!(format!("{e:#}").contains("not a directory") || format!("{e:#}").contains("symlink"), "{e:#}");
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         assert_eq!(fs::metadata(&outside).unwrap().permissions().mode(), mode_before);
@@ -1173,12 +1144,12 @@ mod tests {
         let root2 = t.0.join("root2");
         fs::create_dir_all(&root2).unwrap();
         std::os::unix::fs::symlink(&outside, root2.join("usr")).unwrap();
-        assert!(install(&cache, &root2, false).is_err());
+        assert!(install(&cache, &root2).is_err());
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         // a failure mid-install (a directory where a file goes) leaves no temporary file
         let root3 = t.0.join("root3");
         fs::create_dir_all(root3.join("usr/y")).unwrap();
-        assert!(install(&cache, &root3, false).is_err());
+        assert!(install(&cache, &root3).is_err());
         assert!(no_tmp_left(&root3));
     }
 
@@ -1198,21 +1169,16 @@ mod tests {
         fs::write(&ip, idx.with_chunks(&chunks)).unwrap();
         let cdir = t.0.join("cdir");
         fs::create_dir_all(&cdir).unwrap();
-        // --verify-data decodes every chunk: refused, nothing left
-        let full = store::PullOpts { verify_data: true, ..Default::default() };
+        // pull checks what the signed stored hash covers, so it takes the chunk; the wrong
+        // unencoded hash can't be used for reuse later: reuse reads the data back
         let c = cdir.join("w-1-1.pkg.btr");
-        let e = store::pull(&net::Source::Dir(store.clone()), "w-1-1", &c, &U, &full).unwrap_err();
-        assert!(format!("{e:#}").contains("unencoded hash"), "{e:#}");
-        assert!(!c.exists() && !part_path(&c).exists());
-        // the default pull checks what the signed stored hash covers, so it takes the chunk; the
-        // wrong unencoded hash can't be used for reuse later: reuse reads the data back
         pull_dir(&store, "w-1-1", &c, &U).unwrap();
         let src2 = make_pkg(&t.0, "w-1-2", &spec(10));
         conv(&src2, &store);
         let p = pull_dir(&store, "w-1-2", &cdir.join("w-1-2.pkg.btr"), &U).unwrap();
         assert!(p.bad_local == 0 && p.reused_chunks == (idx.chunks.len() - 1) as u64, "{p:?}");
         let root = t.0.join("root");
-        install(&cdir.join("w-1-2.pkg.btr"), &root, false).unwrap();
+        install(&cdir.join("w-1-2.pkg.btr"), &root).unwrap();
         check_tree(&root, &spec(10));
     }
 
@@ -1253,7 +1219,7 @@ mod tests {
         sign::keygen(&t.0.join("repo")).unwrap();
         sign::keygen(&t.0.join("other")).unwrap();
         let k = sign::SecretKey::load(&t.0.join("repo.sec")).unwrap();
-        convert(&src, &store, &store.join(net::DEFAULT_PARTS), Some((&k, "repo")), &store::RawMap::new(), 4096).unwrap();
+        convert(&src, &store, &store.join(net::DEFAULT_PARTS), Some((&k, "repo")), &store::RawMap::new()).unwrap();
         let keys = t.0.join("keys");
         fs::create_dir_all(&keys).unwrap();
         fs::copy(t.0.join("repo.pub"), keys.join("repo.pub")).unwrap();
@@ -1308,10 +1274,11 @@ mod tests {
         std::os::unix::fs::symlink("t.db.tar.zst", d.join("t.db")).unwrap();
         sign::keygen(&t.0.join("k")).unwrap();
         let k = sign::SecretKey::load(&t.0.join("k.sec")).unwrap();
-        let o = repo::RepoOpts { key: Some((&k, "k")), gpg_keyring: None, drop_missing: true, small: 4096, jobs: 2, db_in: None, parts: "pkg".into() };
+        let o = repo::RepoOpts { key: Some((&k, "k")), gpg_keyring: None, jobs: 2, db_in: None, parts: "pkg".into() };
         let st = repo::repo_update(&d, "t", &o).unwrap();
-        assert_eq!((st.packages, st.converted, st.missing, st.dropped, st.failed), (3, 2, 1, 1, 0), "{st:?}");
-        // the database: same layout, fields added, other %DATA% kept, the missing package gone
+        assert_eq!((st.packages, st.converted, st.missing, st.failed), (3, 2, 1, 0), "{st:?}");
+        // the database: same layout, fields added, other %DATA% kept, the package without a file
+        // as it was
         let db = zstd::stream::decode_all(&fs::read(d.join("t.db.tar.zst")).unwrap()[..]).unwrap();
         let mut descs = std::collections::BTreeMap::new();
         for e in tar::Archive::new(&db[..]).entries().unwrap() {
@@ -1321,7 +1288,8 @@ mod tests {
             e.read_to_string(&mut s).unwrap();
             descs.insert(p, s);
         }
-        assert_eq!(descs.keys().cloned().collect::<Vec<_>>(), ["p-1-1/", "p-1-1/desc", "q-2-1/", "q-2-1/desc"]);
+        assert_eq!(descs.keys().cloned().collect::<Vec<_>>(), ["gone-1-1/", "gone-1-1/desc", "p-1-1/", "p-1-1/desc", "q-2-1/", "q-2-1/desc"]);
+        assert!(!descs["gone-1-1/desc"].contains("btrpkg."));
         let q = &descs["q-2-1/desc"];
         assert!(q.contains("%DATA%\nother.key=1\nbtrpkg.index=q-2-1-x86_64.btrpkg\nbtrpkg.id="), "{q}");
         let id = q.lines().find_map(|l| l.strip_prefix("btrpkg.id=")).unwrap();
@@ -1381,7 +1349,7 @@ mod tests {
         assert_eq!(st.iter().map(|s| s.fetched_chunks).sum::<u64>(), (idx_a.chunks.len() + idx_b.chunks.len()) as u64);
         for (c, s) in caches.iter().zip([spec(3), spec(11)]) {
             let r = t.0.join(format!("root-{}", c.file_name().unwrap().to_str().unwrap()));
-            install(c, &r, false).unwrap();
+            install(c, &r).unwrap();
             check_tree(&r, &s);
         }
         // again: everything already in the cache
@@ -1409,7 +1377,7 @@ mod tests {
         let other = t.0.join("other");
         fs::create_dir_all(&other).unwrap();
         pull_dir(&store, "q-1-1-x86_64", &other.join("q-1-1-x86_64.pkg.btr"), &U).unwrap();
-        install(&other.join("q-1-1-x86_64.pkg.btr"), &root, false).unwrap();
+        install(&other.join("q-1-1-x86_64.pkg.btr"), &root).unwrap();
         fs::remove_dir_all(&other).unwrap();
         let cdir = t.0.join("cache");
         fs::create_dir_all(&cdir).unwrap();
@@ -1419,13 +1387,13 @@ mod tests {
         // tool (300 kB, 3 chunks) is unchanged and comes from the installed file
         assert_eq!((p.installed_chunks, p.fetched_chunks, p.reused_chunks), (3, 2, 0), "{p:?}");
         let r2 = t.0.join("root2");
-        install(&cdir.join("q-2-1-x86_64.pkg.btr"), &r2, false).unwrap();
+        install(&cdir.join("q-2-1-x86_64.pkg.btr"), &r2).unwrap();
         check_tree(&r2, &s2);
         // version 1's tool moved to another path (and its other names are gone): found through
         // pacman's local database by size and name, checked like any installed file
         let rm = t.0.join("root-moved");
         pull_dir(&store, "q-1-1-x86_64", &other_cache(&t.0), &U).unwrap();
-        install(&other_cache(&t.0), &rm, false).unwrap();
+        install(&other_cache(&t.0), &rm).unwrap();
         fs::create_dir_all(rm.join("usr/libexec")).unwrap();
         fs::rename(rm.join("usr/bin/tool"), rm.join("usr/libexec/tool")).unwrap();
         fs::remove_file(rm.join("usr/bin/tool-copy")).unwrap();
@@ -1443,7 +1411,7 @@ mod tests {
         let p = store::pull(&src, "q-2-1-x86_64", &cm, &U, &om).unwrap();
         assert_eq!((p.installed_chunks, p.installed_moved, p.fetched_chunks), (3, 3, 2), "moved: {p:?}");
         let r4 = t.0.join("root4");
-        install(&cm, &r4, false).unwrap();
+        install(&cm, &r4).unwrap();
         check_tree(&r4, &s2);
         // another package's entry with a name that starts the same is not used
         fs::rename(&db, rm.join("var/lib/pacman/local/q-extra-1-1")).unwrap();
@@ -1459,7 +1427,7 @@ mod tests {
         let p = store::pull(&src, "q-2-1-x86_64", &cdir.join("q-2-1-x86_64.pkg.btr"), &U, &o).unwrap();
         assert_eq!((p.installed_chunks, p.fetched_chunks), (2, 3), "{p:?}");
         let r3 = t.0.join("root3");
-        install(&cdir.join("q-2-1-x86_64.pkg.btr"), &r3, false).unwrap();
+        install(&cdir.join("q-2-1-x86_64.pkg.btr"), &r3).unwrap();
         check_tree(&r3, &s2);
         assert_eq!(store::pkgname("q-2-1-x86_64"), "q");
         assert_eq!(store::pkgname("omarchy-dev-4.0.0.r8083.gb20d787-1-x86_64"), "omarchy-dev");
@@ -1484,7 +1452,7 @@ mod tests {
         assert_eq!(p2.reused_chunks, 3, "{p2:?}");
         assert_eq!(p2.fetched_chunks, 2, "{p2:?}");
         let root = t.0.join("root");
-        install(&cdir.join("q-2-1.pkg.btr"), &root, false).unwrap();
+        install(&cdir.join("q-2-1.pkg.btr"), &root).unwrap();
         check_tree(&root, &s2);
 
         // a damaged cache file is not a source: its chunks are checked before reuse
@@ -1499,7 +1467,7 @@ mod tests {
         let p3 = pull_dir(&store, "q-2-1", &cdir.join("q-2-1.pkg.btr"), &U).unwrap();
         assert_eq!((p3.bad_local, p3.reused_chunks, p3.fetched_chunks), (1, 2, 3), "{p3:?}");
         let root = t.0.join("root-again");
-        install(&cdir.join("q-2-1.pkg.btr"), &root, false).unwrap();
+        install(&cdir.join("q-2-1.pkg.btr"), &root).unwrap();
         check_tree(&root, &s2);
 
         // the header ID from the repo database: a wrong one is refused before anything is written
@@ -1541,7 +1509,7 @@ mod tests {
         // unencoded data
         let parts = store.join(net::DEFAULT_PARTS);
         let reframed = |src: &Path| -> (Vec<u8>, Vec<(Chunk, Vec<u8>)>) {
-            let (ib, items) = build(src, 4096).unwrap();
+            let (ib, items) = build(src).unwrap();
             let items: Vec<(Chunk, Vec<u8>)> = items.into_iter().map(|(c, d)| {
                 if c.compression != COMP_ZSTD { return (c, d); }
                 let (comp, b) = frame_at(3, zstd::bulk::decompress(&d, c.unencoded_len as usize).unwrap()).unwrap();
@@ -1562,7 +1530,7 @@ mod tests {
         let c = t.0.join("c");
         fs::create_dir_all(&c).unwrap();
         pull_dir(&store, "r-1-2", &c.join("r.pkg.btr"), &U).unwrap();
-        install(&c.join("r.pkg.btr"), &t.0.join("root"), false).unwrap();
+        install(&c.join("r.pkg.btr"), &t.0.join("root")).unwrap();
         check_tree(&t.0.join("root"), &s);
 
         // nothing kept on disk for this: the map comes from the indexes

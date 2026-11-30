@@ -11,7 +11,7 @@
 //! Per package name in a repository, kept are: the version the database names (current), every
 //! version newer than it (published, database not swapped yet), and the `keep - 1` newest versions
 //! older than it (clients with an older database). A package the database no longer has keeps its
-//! `keep - 1` newest versions. A pruned version loses its index (`NAME.btrpkg`), its `.sig` and `.src` and, in a
+//! `keep - 1` newest versions. A pruned version loses its index (`NAME.btrpkg`), its `.sig` and, in a
 //! mirror, its `.pkg.tar.*` file and `.sig`. Then every btrpart in the directory that no kept index
 //! names goes.
 //!

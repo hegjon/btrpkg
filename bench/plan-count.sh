@@ -10,7 +10,7 @@ W=/usr/local/bin/btrpkg-logged
 printf '#!/bin/sh\necho "$*" >> %s\nexec /usr/bin/btrpkg "$@"\n' "$LOG" > $W; chmod 755 $W
 for f in $(pacman --config $C -Sp --print-format "%f" $T); do rm -f $CACHE/${f%.pkg.tar.*}.pkg.btr $CACHE/${f%.pkg.tar.*}.pkg.btr.sig; done
 rm -rf $CACHE/download-btrpkg $CACHE/download-btrpkg.want
-awk -v w=$W '/^\[options\]/ {print; print "BtrPkgHelper = " w " --h2c"; next} {print}' $C > $BC
+awk -v w=$W '/^\[options\]/ {print; print "BtrPkgHelper = " w " --http h2"; next} {print}' $C > $BC
 $PAC --config $BC -Syy >/dev/null 2>&1 # the test repository's database (another test may have left the system's)
 : > $LOG; chmod 666 $LOG
 $PAC --config $BC -Sw --noconfirm $T >/tmp/plan-count.out 2>&1; rc=$?
