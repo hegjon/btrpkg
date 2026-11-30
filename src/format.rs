@@ -6,11 +6,12 @@
 //! header (and its signature) is the same in both:
 //!
 //!   index      (repository NAME.btrpkg)    header | chunk table | entries | small-file blob
-//!   cache file (pacman's NAME.pkg.btr)     index | zero padding up to image_base | image
+//!   cache file (pacman's NAME.pkg.tar)     a tar whose first member, `.BTRPKG`, is the index
 //!
-//! `image_base = align(index_len)`. In the cache file each chunk sits at `image_base + image_off`,
-//! as a btrfs compressed extent when it is zstd, and every large file is a 4 KiB-aligned range of
-//! the image that `install` reflinks.
+//! The image is the large files' data, each file starting on a 4 KiB boundary (an entry's
+//! `data_off`), cut into chunks. The cache file (cachetar.rs) holds each file's chunks at a 4 KiB
+//! boundary of the tar, as btrfs compressed extents when they are zstd, so installing a large
+//! file reflinks them.
 //!
 //! Header, 256 bytes, little endian:
 //!
@@ -27,10 +28,11 @@
 //! | 160..224 | zero (reserved) |
 //! | 224 | SHA-256 of bytes 0..224 (the header hash) |
 //!
-//! Chunk table entry, 88 bytes: image offset u64, unencoded length u32, stored length u32,
-//! compression u8 (0 raw, 2 zstd), 7 zero bytes, SHA-256 of the stored bytes, SHA-256 of the
-//! unencoded bytes (the file data zero-padded to 4 KiB). For a raw chunk both hashes are equal.
-//! Chunks are in image order and cover the image without gaps.
+//! Chunk table entry, 72 bytes: unencoded length u32, stored length u32, SHA-256 of the stored
+//! bytes, SHA-256 of the unencoded bytes (the file data zero-padded to 4 KiB). Chunks are in
+//! image order and cover the image without gaps: a chunk's image offset is the sum of the
+//! unencoded lengths before it. A chunk whose stored length is its unencoded length is raw (both
+//! hashes are equal); a shorter stored length means a zstd frame.
 //!
 //! Readers check each section against the header before using it and before reading the next
 //! one, so the chunk table can be used before the entries and blob have arrived.
@@ -42,7 +44,7 @@ pub const MAGIC: &[u8; 8] = b"BTRPKG\0\0";
 pub const VERSION: u32 = 0;
 pub const HASH_SHA256: u8 = 1;
 pub const HDR: usize = 256;
-pub const ENT: usize = 88;
+pub const ENT: usize = 72;
 pub const BLOCK: u64 = 4096;
 pub const MAX_EXTENT: usize = 128 * 1024;
 pub const COMP_NONE: u8 = 0;
@@ -86,9 +88,11 @@ pub fn hex(b: &[u8]) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chunk {
+    /// where its data is in the image: the sum of the unencoded lengths before it (not stored)
     pub image_off: u64,
     pub unencoded_len: u32,
     pub encoded_len: u32,
+    /// COMP_NONE when the stored length is the unencoded length, else COMP_ZSTD (not stored)
     pub compression: u8,
     /// SHA-256 of the bytes as stored (the zstd frame, or the raw data)
     pub stored: Hash,
@@ -186,26 +190,17 @@ impl Header {
     pub fn index_len(&self) -> u64 {
         HDR as u64 + self.table_len() + self.entries_len + self.blob_len
     }
-    pub fn image_base(&self) -> u64 {
-        align(self.index_len())
-    }
     /// A full download: the index plus every chunk's stored bytes (`btrpkg.size`).
     pub fn download_len(&self, chunks: &[Chunk]) -> u64 {
         self.index_len() + chunks.iter().map(|c| c.encoded_len as u64).sum::<u64>()
-    }
-    pub fn cache_len(&self) -> u64 {
-        self.image_base() + self.image_len
     }
 }
 
 pub fn encode_table(chunks: &[Chunk]) -> Vec<u8> {
     let mut v = Vec::with_capacity(chunks.len() * ENT);
     for c in chunks {
-        v.extend_from_slice(&c.image_off.to_le_bytes());
         v.extend_from_slice(&c.unencoded_len.to_le_bytes());
         v.extend_from_slice(&c.encoded_len.to_le_bytes());
-        v.push(c.compression);
-        v.extend_from_slice(&[0u8; 7]);
         v.extend_from_slice(&c.stored);
         v.extend_from_slice(&c.raw);
     }
@@ -217,24 +212,20 @@ pub fn decode_table(b: &[u8], image_len: u64) -> Result<Vec<Chunk>> {
     let mut out = Vec::with_capacity(b.len() / ENT);
     let mut next = 0u64;
     for (i, e) in b.chunks_exact(ENT).enumerate() {
-        let c = Chunk {
-            image_off: u64_at(e, 0),
-            unencoded_len: u32_at(e, 8),
-            encoded_len: u32_at(e, 12),
-            compression: e[16],
-            stored: e[24..56].try_into().unwrap(),
-            raw: e[56..88].try_into().unwrap(),
-        };
-        ensure!(e[17..24] == [0; 7], "chunk {i}: reserved bytes are set");
-        ensure!(c.image_off == next, "chunk {i}: not where the previous chunk ends");
-        ensure!(c.unencoded_len > 0 && c.unencoded_len as usize <= MAX_EXTENT && c.unencoded_len as u64 % BLOCK == 0,
+        let (unencoded_len, encoded_len) = (u32_at(e, 0), u32_at(e, 4));
+        ensure!(unencoded_len > 0 && unencoded_len as usize <= MAX_EXTENT && unencoded_len as u64 % BLOCK == 0,
             "chunk {i}: bad length");
-        match c.compression {
-            COMP_NONE => ensure!(c.encoded_len == c.unencoded_len && c.stored == c.raw, "chunk {i}: bad raw chunk"),
-            // btrfs only takes a compressed extent that is smaller than its data
-            COMP_ZSTD => ensure!(c.encoded_len > 0 && c.encoded_len < c.unencoded_len, "chunk {i}: bad zstd chunk"),
-            x => anyhow::bail!("chunk {i}: unknown compression {x}"),
-        }
+        // btrfs only takes a compressed extent that is smaller than its data
+        ensure!(encoded_len > 0 && encoded_len <= unencoded_len, "chunk {i}: bad stored length");
+        let c = Chunk {
+            image_off: next,
+            unencoded_len,
+            encoded_len,
+            compression: if encoded_len == unencoded_len { COMP_NONE } else { COMP_ZSTD },
+            stored: e[8..40].try_into().unwrap(),
+            raw: e[40..72].try_into().unwrap(),
+        };
+        ensure!(c.compression != COMP_NONE || c.stored == c.raw, "chunk {i}: raw chunk with two hashes");
         next += c.unencoded_len as u64;
         out.push(c);
     }
@@ -320,9 +311,9 @@ fn safe_path(p: &[u8]) -> bool {
         && p.split(|&c| c == b'/').all(|c| !c.is_empty() && c != b"." && c != b"..")
 }
 
-/// Everything `install` relies on: safe paths, known kinds, data inside the image or blob, no
+/// Everything installing relies on: safe paths, known kinds, data inside the image or blob, no
 /// path that leads through a symlink or file of the same package, and hardlinks only to files
-/// the package placed before. (Symlinks already on disk are refused by `install` itself.)
+/// the package placed before. (pacman refuses to extract through symlinks already on disk.)
 pub fn check_entries(entries: &[Entry], image_len: u64, blob_len: u64) -> Result<()> {
     let mut files: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     let mut not_dirs: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
@@ -557,7 +548,6 @@ mod tests {
         assert_eq!(idx.chunks, chunks);
         assert_eq!(idx.bytes, b);
         assert_eq!(idx.hdr.index_len(), b.len() as u64);
-        assert_eq!(idx.hdr.image_base() % BLOCK, 0);
         assert_eq!(idx.with_chunks(&chunks), b);
         // the header hash identifies the index: same input, same bytes
         assert_eq!(build_index(&ents, &small, &chunks, image_len).unwrap(), b);
@@ -635,14 +625,13 @@ mod tests {
     fn bad_tables_are_rejected() {
         let (ents, small, chunks, image_len) = sample();
         let bad: Vec<Box<dyn Fn(&mut Vec<Chunk>)>> = vec![
-            Box::new(|c| c[1].image_off = 4096),                       // overlap
-            Box::new(|c| c[1].image_off = 16384),                      // gap
             Box::new(|c| c[0].unencoded_len = 8000),                   // unaligned
             Box::new(|c| c[0].unencoded_len = 256 * 1024),             // too large
-            Box::new(|c| c[0].encoded_len = c[0].unencoded_len),       // compressed but not smaller
+            Box::new(|c| c[0].unencoded_len = 4096),                   // image not covered
+            Box::new(|c| c[0].encoded_len = c[0].unencoded_len),       // as long as its data: raw, with two hashes
+            Box::new(|c| c[0].encoded_len = c[0].unencoded_len + 1),   // longer than its data
+            Box::new(|c| c[0].encoded_len = 0),                        // nothing stored
             Box::new(|c| c[1].stored[0] ^= 1),                         // raw chunk with two hashes
-            Box::new(|c| c[1].encoded_len = 100),                      // raw chunk with a stored length
-            Box::new(|c| c[0].compression = 1),                        // zlib
             Box::new(|c| { c.pop(); }),                                // image not covered
         ];
         for (i, f) in bad.iter().enumerate() {

@@ -80,9 +80,10 @@ fn read_repo(dir: &Path, parts: &Path) -> Result<Repo> {
     let mut current = HashSet::new();
     let (mut ours, mut other) = (0usize, 0usize);
     for d in repo::descs(&tarb)? {
-        let Some(idx) = d.data("btrpkg.index") else { continue };
-        let stem = store::index_name(idx).with_context(|| format!("{}: odd btrpkg.index {idx:?}", dbs[0].display()))?;
-        current.insert(stem.to_string());
+        // an entry with btrpkg data: its index is named after its package file
+        if d.data("btrpkg.id").is_none() { continue; }
+        let stem = pkg_stem(Path::new(d.get("%FILENAME%").unwrap_or_default())).with_context(|| dbs[0].display().to_string())?;
+        current.insert(stem);
         let p = d.data("btrpkg.parts").unwrap_or(net::DEFAULT_PARTS);
         if crate::parts_dir(dir, p).ok().and_then(|q| q.canonicalize().ok()).as_deref() == Some(parts) { ours += 1 } else { other += 1 }
     }

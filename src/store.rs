@@ -14,8 +14,8 @@
 //!   NAME.btrpkg.sig      signify signature over the index header (sign.rs), when published
 //!                        with a key
 //! Publish writes chunks, then the signature, then the index, so a published index never refers
-//! to a missing chunk or lacks its signature. Clients make cache files named NAME.pkg.btr (and
-//! NAME.pkg.btr.sig, the same signature) from it.
+//! to a missing chunk or lacks its signature. Clients make the cache file NAME.pkg.tar from it
+//! (cachetar.rs).
 use super::*;
 use std::os::unix::ffi::OsStrExt;
 
@@ -27,11 +27,8 @@ pub(crate) fn part_rel(h: &[u8]) -> String {
 
 pub(crate) fn hpath(dir: &Path, h: &[u8]) -> PathBuf { dir.join(part_rel(h)) }
 
-/// The thin index of package NAME (NAME-VER-REL-ARCH) in a repository, next to
-/// NAME.pkg.tar.zst, as the database's btrpkg.index names it; and back. It is a cache file
-/// without its data (the same bytes a cache file starts with, and the same signature): clients
-/// fill the data in and name the result NAME.pkg.btr (`cache_rel`). The different suffix keeps a
-/// thin index from passing for a cache file, and doesn't clash with pacman's `.pkg.tar.*`.
+/// The thin index of package NAME (NAME-VER-REL-ARCH) in a repository, next to the package file
+/// NAME.pkg.tar.EXT (`pkg_stem` gives NAME); and back.
 pub(crate) const INDEX_EXT: &str = ".btrpkg";
 pub(crate) fn index_rel(name: impl std::fmt::Display) -> String { format!("{name}{INDEX_EXT}") }
 pub(crate) fn index_name(rel: &str) -> Option<&str> {
@@ -39,8 +36,9 @@ pub(crate) fn index_name(rel: &str) -> Option<&str> {
 }
 /// Its signify signature.
 pub(crate) fn sig_rel(name: impl std::fmt::Display) -> String { format!("{name}{INDEX_EXT}.sig") }
-/// The cache file of package NAME in a pacman cache directory (index + data), and back.
-pub(crate) const CACHE_EXT: &str = ".pkg.btr";
+/// The cache file of package NAME in a pacman cache directory: an uncompressed tar that holds
+/// the index, the signature and the package (cachetar.rs); and back.
+pub(crate) const CACHE_EXT: &str = ".pkg.tar";
 pub(crate) fn cache_rel(name: impl std::fmt::Display) -> String { format!("{name}{CACHE_EXT}") }
 pub(crate) fn cache_name(rel: &str) -> Option<&str> {
     rel.strip_suffix(CACHE_EXT).filter(|n| !n.is_empty() && !n.starts_with('.') && !n.contains('/'))
@@ -230,15 +228,19 @@ pub(crate) struct PullStats {
     pub requests: u64, pub retries: u64,
 }
 
-/// Header and chunk table of a cache file, if it is one.
-pub(crate) fn cache_head(p: &Path) -> Option<(File, Header, Vec<Chunk>)> {
-    let f = File::open(p).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut r = BufReader::new(&f);
-    let (hdr, _, chunks, _) = read_head(&mut r).ok()?;
-    (len == hdr.cache_len()).then_some(())?;
-    drop(r);
-    Some((f, hdr, chunks))
+/// A cache file: its index, the signature it carries and where its btrparts are.
+pub(crate) struct Cache { pub file: File, pub idx: Index, pub sig: Option<Vec<u8>>, pub lay: cachetar::Layout }
+
+/// Open a cache file made by `pull` or `pull-ids`: the index in it is checked, and the file must
+/// have exactly the length of the layout that index gives.
+pub(crate) fn open_cache(p: &Path) -> Result<Cache> {
+    let file = File::open(p).with_context(|| format!("open {}", p.display()))?;
+    let (ib, sig) = cachetar::read_members(&file).with_context(|| p.display().to_string())?;
+    let idx = parse_index(&ib).with_context(|| p.display().to_string())?;
+    ensure!(ib.len() as u64 == idx.hdr.index_len(), "{}: trailing data after the index", p.display());
+    let lay = cachetar::layout(&idx, sig.as_deref())?;
+    ensure!(file.metadata()?.len() == lay.len, "{}: not the {} bytes its index gives (damaged, or not a btrpkg cache file)", p.display(), lay.len);
+    Ok(Cache { file, idx, sig, lay })
 }
 
 /// The package name of NAME-VERSION-REL-ARCH (pacman's file naming).
@@ -248,13 +250,10 @@ pub(crate) fn pkgname(name: &str) -> &str {
 }
 
 /// The signature published next to an index in a directory store, if any.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn read_sig(store: &Path, name: &str) -> Option<String> {
     fs::read_to_string(store.join(sig_rel(name))).ok()
 }
-
-/// Largest index `pull` downloads (ansible's, the largest seen, is 3.6 MB).
-const MAX_INDEX: usize = 256 << 20;
 
 /// Index and signature of NAME from a source.
 pub(crate) fn fetch_index(src: &net::Source, name: &str, ns: &mut net::NetStats) -> Result<(Vec<u8>, Option<String>)> {
@@ -264,7 +263,7 @@ pub(crate) fn fetch_index(src: &net::Source, name: &str, ns: &mut net::NetStats)
 /// The indexes (and signatures, if there are any) of `names` from one source, all requested
 /// at once (over HTTP/2 on one connection); one result per name, in order.
 pub(crate) fn fetch_indexes(src: &net::Source, names: &[&str], ns: &mut net::NetStats) -> Vec<Result<(Vec<u8>, Option<String>)>> {
-    let reqs: Vec<(String, usize)> = names.iter().flat_map(|n| [(index_rel(n), MAX_INDEX), (sig_rel(n), 4096)]).collect();
+    let reqs: Vec<(String, usize)> = names.iter().flat_map(|n| [(index_rel(n), cachetar::MAX_INDEX), (sig_rel(n), cachetar::MAX_SIG)]).collect();
     let mut got = src.get_all(&reqs, ns).into_iter();
     names.iter().map(|name| {
         let (ib, sig) = (got.next().unwrap(), got.next().unwrap());
@@ -371,24 +370,31 @@ pub(crate) fn data_len(c: &Chunk, files: &HashMap<u64, (Vec<u8>, u64, u64)>) -> 
     }
 }
 
-/// Read a piece of an installed file (a regular file, not followed through a final symlink),
-/// zero-padded to `len`. Returns the open file too, for reflinking the piece.
-fn read_installed_path(p: &Path, off: u64, data_len: u64, len: u32) -> Option<(File, Vec<u8>)> {
+/// An installed file to take data from: a regular file (not followed through a final symlink) of
+/// at least `end` bytes.
+fn open_installed(p: &Path, end: u64) -> Option<File> {
     let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok()?;
     let md = f.metadata().ok()?;
-    if !md.is_file() || md.len() < off + data_len { return None; }
+    (md.is_file() && md.len() >= end).then_some(f)
+}
+
+/// `dlen` bytes at `off` of a local file, zero-padded to `len`: a btrpart's unencoded data, if the
+/// file still holds it.
+fn read_padded(f: &File, off: u64, dlen: u32, len: u32) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len as usize];
-    f.read_exact_at(&mut buf[..data_len as usize], off).ok()?;
-    Some((f, buf))
+    f.read_exact_at(&mut buf[..dlen as usize], off).ok()?;
+    Some(buf)
 }
 
 pub(crate) struct PullOpts<'a> {
     /// an installed root to take unchanged data from (the package's older version, however it was
     /// installed)
     pub installed: Option<&'a Path>,
-    /// fsync the cache file before renaming it into place (a caller placing many packages syncs
-    /// the filesystem once instead)
+    /// fsync each cache file before it gets its name
     pub fsync: bool,
+    /// one syncfs of the cache directory's filesystem before the cache files get their names
+    /// (many packages at once: a cache file under its name is whole, also after a crash)
+    pub syncfs: bool,
     /// called with the chunks still missing (store path, length) after all local reuse, before
     /// they are read from the source: lets another process fetch them into a directory source
     pub before_fetch: Option<&'a (dyn Fn(&[(String, usize)]) -> Result<()> + Sync)>,
@@ -404,216 +410,255 @@ pub(crate) struct PullOpts<'a> {
 
 impl Default for PullOpts<'_> {
     fn default() -> Self {
-        PullOpts { installed: None, fsync: true, before_fetch: None,
-            plan_only: false, progress: false, parts: net::DEFAULT_PARTS }
+        PullOpts { installed: None, fsync: true, syncfs: false, before_fetch: None, plan_only: false, progress: false, parts: net::DEFAULT_PARTS }
     }
 }
 
-/// Pull NAME from a source into CACHE. The index must pass `trust` before anything is written.
-/// Each chunk comes from, in this order: an older cache file of the same package (reflinked,
-/// after reading the range back and checking its hash), an installed file of the same path
-/// (read, checked against the unencoded hash, compressed here), or the source (checked and
-/// written as an encoded extent).
-#[allow(dead_code)]
+/// Pull NAME from a source into CACHE (see `pull_many`), with the signature the source has.
+#[cfg(test)]
 pub(crate) fn pull(src: &net::Source, name: &str, cache: &Path, trust: &sign::Trust, o: &PullOpts) -> Result<PullStats> {
     let mut ns = net::NetStats::default();
-    let (ib, _) = fetch_index(src, name, &mut ns)?;
-    pull_index(src, name, &ib, cache, trust, o, ns)
+    let (ib, sig) = fetch_index(src, name, &mut ns)?;
+    pull_index(src, name, &ib, sig.as_deref(), cache, trust, o, ns)
 }
 
-pub(crate) fn pull_index(src: &net::Source, name: &str, ib: &[u8], cache: &Path, trust: &sign::Trust, o: &PullOpts, ns: net::NetStats) -> Result<PullStats> {
-    let mut v = pull_many(&src.parts(o.parts)?, &[PullItem { name, ib, cache, trust }], o, ns)?;
+pub(crate) fn pull_index(src: &net::Source, name: &str, ib: &[u8], sig: Option<&str>, cache: &Path, trust: &sign::Trust, o: &PullOpts, ns: net::NetStats) -> Result<PullStats> {
+    let mut v = pull_many(&src.parts(o.parts)?, &[PullItem { name, ib, sig, cache, trust }], o, ns)?;
     Ok(v.pop().unwrap())
 }
 
-pub(crate) struct PullItem<'a> { pub name: &'a str, pub ib: &'a [u8], pub cache: &'a Path, pub trust: &'a sign::Trust }
+/// One package to pull: its index (and the signature that goes into the cache file with it).
+pub(crate) struct PullItem<'a> { pub name: &'a str, pub ib: &'a [u8], pub sig: Option<&'a str>, pub cache: &'a Path, pub trust: &'a sign::Trust }
 
-/// Where a chunk's data will come from.
-/// `Installed`: path, offset in the file, data length, and whether the file is the old version's
-/// file at another path (moved; see `moved_files`).
-enum From { Local(usize, u64), Installed(PathBuf, u64, u64, bool), Download }
-
-#[derive(Debug)]
-struct Planned;
-impl std::fmt::Display for Planned { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "planned") } }
-impl std::error::Error for Planned {}
+/// Where a btrpart's data may be on this machine: `dlen` bytes of it at `off` of an older cache
+/// file of the package or of an installed file. For a file's last btrpart `dlen` is less than its
+/// unencoded length, and what follows there is not its padding.
+struct Local { from: From, off: u64, dlen: u32 }
+/// `Cache`: index into the job's `srcs`. `Installed`: the path, and whether it is the old
+/// version's file at another path (see `moved_files`).
+enum From { Cache(usize), Installed(PathBuf, bool) }
 
 /// One package being pulled.
 struct Job<'a> {
     item: &'a PullItem<'a>,
     idx: Index,
     st: PullStats,
+    /// image offset of every btrpart -> (path, offset in the file, bytes of file data)
+    files: HashMap<u64, (Vec<u8>, u64, u64)>,
+    /// false: already in the cache
+    todo: bool,
     out: Option<File>,
     tmp: PathBuf,
+    /// older cache files of the package
     srcs: Vec<File>,
+    /// where the btrparts go, and the first block of every gap that waits for a file's last bytes
+    lay: Option<cachetar::Layout>,
 }
 
-/// Pull several packages from one source. Each chunk comes from, in this order: an older cache
-/// file of the same package (reflinked), an installed file of the same path (whole pieces
-/// reflinked, tails compressed here), or the source. Reused data is read back and its unencoded
-/// hash checked first, in parallel. All packages' downloads share one queue, so the connection
-/// stays busy across package boundaries. Every index must pass its `trust` before anything is
-/// written. A failure leaves none of the packages' cache files behind. `src` is the btrparts
-/// directory itself (`Source::parts`), not the store.
+fn whole(n: u32) -> u32 { n & !(BLOCK as u32 - 1) }
+
+impl Job<'_> {
+    /// Bytes of file data in a btrpart: less than its unencoded length for a file's last one.
+    fn dlen(&self, c: &Chunk) -> u32 { self.files.get(&c.image_off).map_or(c.unencoded_len, |f| f.2 as u32) }
+
+    /// A btrpart's stored bytes into the cache file, at every place the layout has for it
+    /// (identical files: the further ones are reflinks of the first); `tail` is its file data
+    /// after the whole blocks, which completes the gap behind them.
+    fn put(&mut self, w: &mut ChunkWriter, i: usize, c: &Chunk, stored: &[u8], tail: &[u8]) -> Result<()> {
+        let (out, lay) = (self.out.as_ref().unwrap(), self.lay.as_mut().unwrap());
+        for n in 0..lay.places[i].len() {
+            let p = lay.places[i][n];
+            let first = lay.places[i][0];
+            if n == 0 || p.whole() == 0 || clone_range_at(out, first.off, p.whole() as u64, out, p.off).is_err() {
+                w.write(out, p.off, c, stored, p.whole())?;
+            }
+            if p.whole() < p.dlen { fill(out, &mut lay.gaps[p.gap], tail)?; }
+        }
+        Ok(())
+    }
+}
+
+/// The last bytes of a large file into the gap behind its whole blocks: the gap's first block is
+/// complete with them and written (the rest of the gap already is).
+fn fill(out: &File, g: &mut cachetar::Gap, tail: &[u8]) -> Result<()> {
+    ensure!(g.tail == tail.len() && g.bytes.len() == BLOCK as usize, "cache file layout: {} bytes for a gap that waits for {}", tail.len(), g.tail);
+    g.bytes[..tail.len()].copy_from_slice(tail);
+    out.write_all_at(&g.bytes, g.off)?;
+    g.bytes = Vec::new();
+    Ok(())
+}
+
+/// Pull several packages from one source into cache files (cachetar.rs). Each btrpart comes from,
+/// in this order: an older cache file of the same package, an installed file of the same path
+/// (or the file it moved from), or the source. Local data is read back and its unencoded hash
+/// checked first, in parallel; its whole blocks are then reflinked, so nothing is compressed or
+/// written again. All packages' downloads share one queue, so the connection stays busy across
+/// package boundaries. Every index must pass its `trust` before anything is written. A failure
+/// leaves none of the packages' cache files behind. `src` is the btrparts directory itself
+/// (`Source::parts`), not the store.
 pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut ns: net::NetStats) -> Result<Vec<PullStats>> {
+    use std::collections::HashSet;
     let mut jobs: Vec<Job> = Vec::new();
     for it in items {
         let idx = read_index_checked(&mut &it.ib[..], &|h| it.trust.check(h)).with_context(|| it.name.to_string())?;
         ensure!(it.ib.len() as u64 == idx.hdr.index_len(), "{}: trailing data after the index", it.name);
         let st = PullStats { index_bytes: it.ib.len() as u64, chunks: idx.chunks.len() as u64, ..Default::default() };
-        jobs.push(Job { item: it, idx, st, out: None, tmp: part_path(it.cache), srcs: vec![] });
+        let files = chunk_files(&idx);
+        jobs.push(Job { item: it, idx, st, files, todo: true, out: None, tmp: part_path(it.cache), srcs: vec![], lay: None });
     }
+
+    // 1. per package: where each btrpart can come from (map lookups only)
+    let mut plans: Vec<Vec<Option<Local>>> = Vec::new();
+    for j in jobs.iter_mut() {
+        // Already in the cache (cache files are checked when they are made).
+        if open_cache(j.item.cache).is_ok_and(|c| c.idx.bytes == j.item.ib) {
+            j.st.reused_chunks = j.st.chunks;
+            j.todo = false;
+            plans.push(vec![]);
+            continue;
+        }
+        let dir = j.item.cache.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let want = pkgname(j.item.name);
+        let mut local: HashMap<(Hash, u32), (usize, u64, u32)> = HashMap::new();
+        for ent in fs::read_dir(dir)? {
+            let p = ent?.path();
+            let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(cache_name) else { continue };
+            if p == j.item.cache || pkgname(stem) != want { continue; }
+            let Ok(c) = open_cache(&p) else { continue };
+            j.srcs.push(c.file);
+            for (ch, places) in c.idx.chunks.iter().zip(&c.lay.places) {
+                if let Some(pl) = places.first() { local.entry((ch.raw, ch.unencoded_len)).or_insert((j.srcs.len() - 1, pl.off, pl.dlen)); }
+            }
+        }
+        let moved = match o.installed { Some(root) => moved_files(root, want, &j.idx, |c| local.contains_key(&(c.raw, c.unencoded_len))), None => HashMap::new() };
+        plans.push(j.idx.chunks.iter().map(|c| {
+            if let Some(&(s, off, dlen)) = local.get(&(c.raw, c.unencoded_len)) { return Some(Local { from: From::Cache(s), off, dlen }); }
+            let (root, (path, foff, dlen)) = (o.installed?, j.files.get(&c.image_off)?);
+            Some(match moved.get(path) {
+                Some(old) => Local { from: From::Installed(old.clone(), true), off: *foff, dlen: *dlen as u32 },
+                None => Local { from: From::Installed(root.join(std::ffi::OsStr::from_bytes(path)), false), off: *foff, dlen: *dlen as u32 },
+            })
+        }).collect());
+    }
+
+    // 2. read back and check all local data, all packages at once, in parallel
+    struct Checked { job: usize, chunk: usize, ok: bool, file: Option<File>, tail: Vec<u8>, data: Option<Vec<u8>> }
+    let todo: Vec<(usize, usize)> = plans.iter().enumerate()
+        .flat_map(|(j, p)| p.iter().enumerate().filter(|(_, l)| l.is_some()).map(move |(i, _)| (j, i))).collect();
+    let checked: Vec<Checked> = todo.par_iter().map(|&(j, i)| {
+        let c = &jobs[j].idx.chunks[i];
+        let l = plans[j][i].as_ref().unwrap();
+        let bad = |file| Checked { job: j, chunk: i, ok: false, file, tail: vec![], data: None };
+        let file = match &l.from {
+            From::Cache(_) => None,
+            From::Installed(p, _) => match open_installed(p, l.off + l.dlen as u64) { Some(f) => Some(f), None => return bad(None) },
+        };
+        let src = match &l.from { From::Cache(s) => &jobs[j].srcs[*s], From::Installed(..) => file.as_ref().unwrap() };
+        let Some(buf) = read_padded(src, l.off, l.dlen, c.unencoded_len) else { return bad(file) };
+        if sha256(&buf) != c.raw { return bad(file); }
+        let dl = jobs[j].dlen(c);
+        // a reflink takes whole blocks: all the new cache file needs must be whole blocks here too
+        let fits = whole(l.dlen) >= whole(dl);
+        Checked { job: j, chunk: i, ok: true, file, tail: buf[whole(dl) as usize..dl as usize].to_vec(), data: (!fits).then_some(buf) }
+    }).collect();
+
+    if o.plan_only {
+        let mut seen: HashSet<Hash> = HashSet::new();
+        let ok: HashSet<(usize, usize)> = checked.iter().filter(|c| c.ok).map(|c| (c.job, c.chunk)).collect();
+        for (j, job) in jobs.iter_mut().enumerate().filter(|(_, job)| job.todo) {
+            for (i, c) in job.idx.chunks.iter().enumerate() {
+                if ok.contains(&(j, i)) {
+                    job.st.installed_chunks += 1;
+                    if matches!(plans[j][i], Some(Local { from: From::Installed(_, true), .. })) { job.st.installed_moved += 1; }
+                } else if seen.insert(c.stored) {
+                    job.st.fetched_chunks += 1;
+                    job.st.fetched_bytes += c.encoded_len as u64;
+                }
+            }
+        }
+        return Ok(jobs.into_iter().map(|j| j.st).collect());
+    }
+
     let result = (|| -> Result<()> {
-        // 1. per package: where each chunk can come from (map lookups only)
-        let mut plans: Vec<Vec<From>> = Vec::new();
-        for j in jobs.iter_mut() {
-            // Already in the cache (cache files are checked when they are made).
-            if open_cache(j.item.cache).is_ok_and(|(c, _)| c.bytes == j.item.ib) {
-                j.st.reused_chunks = j.st.chunks;
-                plans.push(vec![]);
-                continue;
-            }
-            let dir = j.item.cache.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let want = pkgname(j.item.name);
-            let mut local: HashMap<(Hash, u32), (usize, u64)> = HashMap::new();
-            for ent in fs::read_dir(dir)? {
-                let p = ent?.path();
-                let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(cache_name) else { continue };
-                if p == j.item.cache || pkgname(stem) != want { continue; }
-                let Some((f, h, chunks)) = cache_head(&p) else { continue };
-                j.srcs.push(f);
-                for c in &chunks {
-                    local.entry((c.raw, c.unencoded_len)).or_insert((j.srcs.len() - 1, h.image_base() + c.image_off));
-                }
-            }
-            let files = if o.installed.is_some() { chunk_files(&j.idx) } else { HashMap::new() };
-            let moved = match o.installed { Some(root) => moved_files(root, want, &j.idx, |c| local.contains_key(&(c.raw, c.unencoded_len))), None => HashMap::new() };
-            let plan = j.idx.chunks.iter().map(|c| {
-                if let Some(&(s, off)) = local.get(&(c.raw, c.unencoded_len)) { return From::Local(s, off); }
-                if let (Some(root), Some((path, foff, dlen))) = (o.installed, files.get(&c.image_off)) {
-                    return match moved.get(path) {
-                        Some(old) => From::Installed(old.clone(), *foff, *dlen, true),
-                        None => From::Installed(root.join(std::ffi::OsStr::from_bytes(path)), *foff, *dlen, false),
-                    };
-                }
-                From::Download
-            }).collect();
-            if o.plan_only {
-                // a File standing for "needs work"; nothing is written in plan mode
-                j.out = Some(File::open("/dev/null")?);
-                plans.push(plan);
-                continue;
-            }
+        let mut w = ChunkWriter::new()?;
+        // 3. the cache files: all that isn't a large file's whole blocks is written now, except
+        // the blocks that start with a large file's last bytes
+        for j in jobs.iter_mut().filter(|j| j.todo) {
             let _ = fs::remove_file(&j.tmp);
-            let out = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&j.tmp)?;
+            let out = OpenOptions::new().read(true).write(true).create_new(true).mode(0o644).open(&j.tmp)?;
             set_nocomp(&out);
-            j.out = Some(out);
-            plans.push(plan);
-        }
-
-        // 2. read back and check every reusable range, all packages at once, in parallel
-        struct Checked { job: usize, chunk: usize, ok: bool, data: Option<Vec<u8>>, file: Option<File> }
-        let todo: Vec<(usize, usize)> = plans.iter().enumerate()
-            .flat_map(|(j, p)| p.iter().enumerate().filter(|(_, f)| !matches!(f, From::Download)).map(move |(i, _)| (j, i))).collect();
-        let checked: Vec<Checked> = todo.par_iter().map(|&(j, i)| {
-            let c = &jobs[j].idx.chunks[i];
-            match &plans[j][i] {
-                From::Local(s, off) => {
-                    let mut buf = vec![0u8; c.unencoded_len as usize];
-                    let ok = jobs[j].srcs[*s].read_exact_at(&mut buf, *off).is_ok() && sha256(&buf) == c.raw;
-                    Checked { job: j, chunk: i, ok, data: None, file: None }
-                }
-                From::Installed(p, foff, dlen, _) => match read_installed_path(p, *foff, *dlen, c.unencoded_len) {
-                    Some((f, buf)) if sha256(&buf) == c.raw => {
-                        let whole = *dlen == c.unencoded_len as u64;
-                        Checked { job: j, chunk: i, ok: true, data: (!whole).then_some(buf), file: Some(f) }
-                    }
-                    _ => Checked { job: j, chunk: i, ok: false, data: None, file: None },
-                },
-                From::Download => unreachable!(),
+            let mut lay = cachetar::layout(&j.idx, j.item.sig.map(str::as_bytes))?;
+            for g in lay.gaps.iter_mut() {
+                let keep = if g.tail > 0 { BLOCK as usize } else { 0 };
+                w.write_plain(&out, g.off + keep as u64, &g.bytes[keep..])?;
+                g.bytes.truncate(keep);
             }
-        }).collect();
-        for ck in checked.iter().filter(|ck| ck.ok) {
-            if matches!(plans[ck.job][ck.chunk], From::Installed(_, _, _, true)) { jobs[ck.job].st.installed_moved += 1; }
+            (j.out, j.lay) = (Some(out), Some(lay));
         }
 
-        if o.plan_only {
-            let ok: std::collections::HashSet<(usize, usize)> = checked.iter().filter(|c| c.ok).map(|c| (c.job, c.chunk)).collect();
-            let mut seen: std::collections::HashSet<Hash> = std::collections::HashSet::new();
-            for (j, plan) in plans.iter().enumerate() {
-                if jobs[j].out.is_none() { continue; }
-                for i in 0..plan.len() {
-                    let c = jobs[j].idx.chunks[i];
-                    if ok.contains(&(j, i)) { jobs[j].st.installed_chunks += 1; continue; }
-                    if !seen.insert(c.stored) { continue; }
-                    jobs[j].st.fetched_chunks += 1;
-                    jobs[j].st.fetched_bytes += c.encoded_len as u64;
-                }
-            }
-            return Err(Planned.into());
-        }
-
-        // 3. reflink what checked out; tails of installed files are compressed (in parallel)
+        // 4. local data that checked out: its whole blocks are reflinked, a file's last bytes
+        // complete the gap behind them; what can't be reflinked is compressed and written (5.)
         let mut can_clone = true;
-        let mut missing: Vec<(usize, usize)> = Vec::new();
-        let mut tails: Vec<(usize, Chunk, Vec<u8>)> = Vec::new();
-        let mut ok_set: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+        let mut done: HashSet<(usize, usize)> = HashSet::new();
+        let mut plain: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         for ck in checked {
             let (j, i) = (ck.job, ck.chunk);
             let c = jobs[j].idx.chunks[i];
-            let off = jobs[j].idx.hdr.image_base() + c.image_off;
+            let l = plans[j][i].as_ref().unwrap();
+            let Job { srcs, out, lay, st, .. } = &mut jobs[j];
             if !ck.ok {
-                if matches!(plans[j][i], From::Local(..)) { jobs[j].st.bad_local += 1; }
+                if matches!(l.from, From::Cache(_)) { st.bad_local += 1; }
                 continue;
             }
-            match &plans[j][i] {
-                From::Local(s, soff) if can_clone => {
-                    let r = clone_range_at(&jobs[j].srcs[*s], *soff, c.unencoded_len as u64, jobs[j].out.as_ref().unwrap(), off);
-                    match r {
-                        Ok(()) => { jobs[j].st.reused_chunks += 1; jobs[j].st.reused_bytes += c.encoded_len as u64; ok_set.insert((j, i)); }
-                        Err(e) => { eprintln!("btrpkg: reflink unavailable ({e}); downloading instead"); can_clone = false; }
-                    }
+            done.insert((j, i));
+            let (out, lay) = (out.as_ref().unwrap(), lay.as_mut().unwrap());
+            let src = match &l.from { From::Cache(s) => &srcs[*s], From::Installed(..) => ck.file.as_ref().unwrap() };
+            let mut cloned = ck.data.is_none() && can_clone;
+            for n in 0..lay.places[i].len() {
+                let p = lay.places[i][n];
+                if !cloned || p.whole() == 0 { continue; }
+                if let Err(e) = clone_range_at(src, l.off, p.whole() as u64, out, p.off) {
+                    eprintln!("btrpkg: reflink unavailable ({e}); copying instead");
+                    (can_clone, cloned) = (false, false);
                 }
-                From::Installed(_, foff, dlen, _) => {
-                    let f = ck.file.as_ref().unwrap();
-                    if ck.data.is_none() && can_clone && clone_range_at(f, *foff, *dlen, jobs[j].out.as_ref().unwrap(), off).is_ok() {
-                        jobs[j].st.installed_chunks += 1;
-                        jobs[j].st.installed_bytes += c.unencoded_len as u64;
-                        jobs[j].st.installed_cloned += 1;
-                        ok_set.insert((j, i));
-                    } else {
-                        let data = match ck.data {
-                            Some(d) => d,
-                            None => { let mut b = vec![0u8; c.unencoded_len as usize]; f.read_exact_at(&mut b[..*dlen as usize], *foff)?; b }
-                        };
-                        tails.push((j, c, data));
-                        ok_set.insert((j, i));
-                    }
+            }
+            if cloned {
+                for n in 0..lay.places[i].len() {
+                    let p = lay.places[i][n];
+                    if p.whole() < p.dlen { fill(out, &mut lay.gaps[p.gap], &ck.tail)?; }
                 }
-                _ => {}
+            } else {
+                plain.push((j, i, match ck.data {
+                    Some(d) => d,
+                    None => read_padded(src, l.off, l.dlen, c.unencoded_len).context("reading local data again")?,
+                }));
+            }
+            match l.from {
+                From::Cache(_) => { st.reused_chunks += 1; st.reused_bytes += c.encoded_len as u64; }
+                From::Installed(_, moved) => {
+                    st.installed_chunks += 1;
+                    st.installed_bytes += c.unencoded_len as u64;
+                    st.installed_cloned += cloned as u64;
+                    st.installed_moved += moved as u64;
+                }
             }
         }
-        let framed: Vec<(usize, Chunk, Vec<u8>)> = tails.into_par_iter().map(|(j, c, d)| -> Result<(usize, Chunk, Vec<u8>)> {
+        // 5. local data without a reflink: compressed here (in parallel) like a btrpart
+        let framed = plain.into_par_iter().map(|(j, i, d)| -> Result<(usize, usize, Chunk, Vec<u8>, Vec<u8>)> {
+            let c = jobs[j].idx.chunks[i];
+            let dl = jobs[j].dlen(&c);
+            let tail = d[whole(dl) as usize..dl as usize].to_vec();
             let (comp, b) = frame(d)?;
-            let stored = if comp == COMP_NONE { c.raw } else { sha256(&b) };
-            Ok((j, Chunk { compression: comp, encoded_len: b.len() as u32, stored, ..c }, b))
-        }).collect::<Result<_>>()?;
-        let mut w = ChunkWriter::new()?;
-        for (j, c, d) in framed {
-            jobs[j].st.installed_chunks += 1;
-            jobs[j].st.installed_bytes += c.unencoded_len as u64;
-            w.write(jobs[j].out.as_ref().unwrap(), jobs[j].idx.hdr.image_base() + c.image_off, &c, &d)?;
-        }
-        for (j, plan) in plans.iter().enumerate() {
-            if jobs[j].out.is_none() { continue; }
-            for i in 0..plan.len() { if !ok_set.contains(&(j, i)) { missing.push((j, i)); } }
-        }
+            Ok((j, i, Chunk { compression: comp, encoded_len: b.len() as u32, ..c }, b, tail))
+        }).collect::<Result<Vec<_>>>()?;
+        for (j, i, c, b, tail) in framed { jobs[j].put(&mut w, i, &c, &b, &tail)?; }
 
-        // 4. one download queue for everything still missing, checked in parallel as it arrives
-        let files: Vec<HashMap<u64, (Vec<u8>, u64, u64)>> = jobs.iter().map(|j| chunk_files(&j.idx)).collect();
+        // 6. one download queue for everything still missing, checked in parallel as it arrives
+        let missing: Vec<(usize, usize)> = jobs.iter().enumerate().filter(|(_, job)| job.todo)
+            .flat_map(|(j, job)| (0..job.idx.chunks.len()).map(move |i| (j, i))).filter(|k| !done.contains(k)).collect();
         let items: Vec<(String, usize, usize)> = missing.iter().map(|&(j, i)| {
             let c = &jobs[j].idx.chunks[i];
-            (part_rel(&c.stored), c.encoded_len as usize, data_len(c, &files[j]))
+            (part_rel(&c.stored), c.encoded_len as usize, data_len(c, &jobs[j].files))
         }).collect();
         // progress: bytes each package still needs from the source
         let mut need = vec![0u64; jobs.len()];
@@ -625,23 +670,30 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
         let mut got = vec![0u64; jobs.len()];
         if let Some(hook) = o.before_fetch {
             // the same chunk can be missing for two packages; ask for it once
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             let uniq: Vec<(String, usize)> = items.iter().filter(|(r, _, _)| seen.insert(r.clone())).map(|(r, l, _)| (r.clone(), *l)).collect();
             hook(&uniq)?;
         }
         src.get_many(&items, &mut ns, |batch| {
-            batch.par_iter().try_for_each(|(k, d)| {
+            // each btrpart against its stored hash; of a file's last one, the file's last bytes
+            let tails: Vec<Vec<u8>> = batch.par_iter().map(|(k, d)| -> Result<Vec<u8>> {
                 let (j, i) = missing[*k];
                 let c = &jobs[j].idx.chunks[i];
-                check_chunk(i, c, d).with_context(|| jobs[j].item.name.to_string())
-            })?;
-            for (k, d) in batch {
+                check_chunk(i, c, d).with_context(|| jobs[j].item.name.to_string())?;
+                let (dl, wh) = (jobs[j].dlen(c) as usize, whole(jobs[j].dlen(c)) as usize);
+                Ok(match c.compression {
+                    _ if wh == dl => vec![],
+                    COMP_ZSTD => decode_chunk(c, d).with_context(|| jobs[j].item.name.to_string())?[wh..dl].to_vec(),
+                    _ => d[wh..dl].to_vec(),
+                })
+            }).collect::<Result<_>>()?;
+            for ((k, d), tail) in batch.into_iter().zip(tails) {
                 let (j, i) = missing[k];
                 let c = jobs[j].idx.chunks[i];
                 jobs[j].st.fetched_chunks += 1;
                 jobs[j].st.fetched_bytes += d.len() as u64;
                 got[j] += d.len() as u64;
-                w.write(jobs[j].out.as_ref().unwrap(), jobs[j].idx.hdr.image_base() + c.image_off, &c, &d)?;
+                jobs[j].put(&mut w, i, &c, &d, &tail)?;
             }
             for (j, g) in got.iter().enumerate() { if need[j] > 0 { say(format!("got\t{}\t{g}", jobs[j].item.name)); } }
             Ok(())
@@ -649,24 +701,22 @@ pub(crate) fn pull_many(src: &net::Source, items: &[PullItem], o: &PullOpts, mut
         for j in jobs.iter() { say(format!("done\t{}", j.item.name)); }
         // the writer is shared: its counts go on the first package, like the request counts
         if let Some(j) = jobs.first_mut() { (j.st.encoded_chunks, j.st.raw_chunks, j.st.fallback_chunks) = (w.encoded_chunks, w.raw_chunks, w.fallback_chunks); }
-        for j in jobs.iter_mut() {
-            let Some(out) = j.out.as_ref() else { continue };
-            out.write_all_at(j.item.ib, 0)?;
-            out.set_len(j.idx.hdr.cache_len())?;
+        for j in jobs.iter().filter(|j| j.todo) {
+            let (out, lay) = (j.out.as_ref().unwrap(), j.lay.as_ref().unwrap());
+            ensure!(lay.gaps.iter().all(|g| g.bytes.is_empty()), "{}: a file's last bytes never arrived", j.item.name);
+            out.set_len(lay.len)?;
             if o.fsync { out.sync_all()?; }
+        }
+        if o.syncfs {
+            if let Some(d) = jobs.iter().find(|j| j.todo).and_then(|j| j.item.cache.parent()) { syncfs_dir(d)?; }
         }
         Ok(())
     })();
     if let Err(e) = result {
-        if o.plan_only && e.downcast_ref::<Planned>().is_some() {
-            return Ok(jobs.into_iter().map(|j| j.st).collect());
-        }
         for j in &jobs { if j.out.is_some() { let _ = fs::remove_file(&j.tmp); } }
         return Err(e);
     }
-    for j in jobs.iter_mut() {
-        if j.out.take().is_some() { fs::rename(&j.tmp, j.item.cache)?; }
-    }
+    for j in jobs.iter().filter(|j| j.todo) { fs::rename(&j.tmp, j.item.cache)?; }
     if let Some(j) = jobs.first_mut() { (j.st.requests, j.st.retries, j.st.ranged, j.st.range_saved) = (ns.requests, ns.retries, ns.ranged, ns.saved); }
     Ok(jobs.into_iter().map(|j| j.st).collect())
 }

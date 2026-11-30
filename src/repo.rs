@@ -4,9 +4,11 @@
 //! the database's %SHA256SUM% and its OpenPGP signature (`gpgv` with pacman's keyring), convert it,
 //! publish its btrparts (into the btrparts directory, `../pkg` by default: beside the
 //! architecture directories, which share it), signature and index (into the directory), then
-//! rewrite the database with four `%DATA%` lines per package:
-//!   btrpkg.index=NAME.btrpkg     btrpkg.id=<header hash>   btrpkg.size=<index + btrpart bytes>
+//! rewrite the database with three `%DATA%` lines per package:
+//!   btrpkg.id=<header hash>   btrpkg.size=<index + btrpart bytes>
 //!   btrpkg.parts=<the btrparts directory, relative to the repository's directory>
+//! The index is NAME.btrpkg next to the package file NAME.pkg.tar.EXT (`pkg_stem`), so no field
+//! names it.
 //! pacman reads `%DATA%` silently, so the same database serves plain pacman unchanged. The
 //! `.pkg.tar.zst` files stay. Order: chunks, signatures and indexes first, the database last.
 //! Packages already converted from the same file (PKGFILE.sha256sum holds its SHA-256) are skipped.
@@ -34,7 +36,7 @@ impl Desc {
     pub(crate) fn lines(&self, k: &str) -> &[String] {
         self.fields.iter().find(|f| f.0 == k).map(|f| &f.1[..]).unwrap_or(&[])
     }
-    /// The value of KEY=VALUE in %DATA% (btrpkg.index and the like).
+    /// The value of KEY=VALUE in %DATA% (btrpkg.id and the like).
     pub(crate) fn data(&self, key: &str) -> Option<&str> { data_field(self.lines("%DATA%"), key) }
     /// Replace this tool's `%DATA%` lines, keeping any others.
     fn set_btrpkg(&mut self, lines: &[String]) {
@@ -173,8 +175,9 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
             st.lock().unwrap().missing += 1;
             return (i, ents[i].1.clone());
         }
-        let name = fname.trim_end_matches(".pkg.tar.zst").trim_end_matches(".pkg.tar.xz").to_string();
+        let name = pkg_stem(Path::new(&fname)).unwrap_or_default();
         let r = (|| -> Result<(Hash, u64, bool)> {
+            pkg_stem(Path::new(&fname))?;
             let ip = dir.join(store::index_rel(&name));
             let sump = dir.join(store::sum_rel(&fname));
             if fs::read_to_string(&sump).is_ok_and(|s| s.split_whitespace().next() == Some(want.as_str())) && ip.exists() {
@@ -201,11 +204,10 @@ pub(crate) fn repo_update(dir: &Path, repo: &str, o: &RepoOpts) -> Result<RepoSt
             Ok((id, size, converted)) => {
                 let mut s = st.lock().unwrap();
                 if converted { s.converted += 1 } else { s.unchanged += 1 }
-                d.set_btrpkg(&[format!("btrpkg.index={}", store::index_rel(&name)), format!("btrpkg.id={}", hex(&id)), format!("btrpkg.size={size}"),
-                    format!("btrpkg.parts={}", o.parts)]);
+                d.set_btrpkg(&[format!("btrpkg.id={}", hex(&id)), format!("btrpkg.size={size}"), format!("btrpkg.parts={}", o.parts)]);
             }
             Err(e) => {
-                eprintln!("btrpkg: {name}: {e:#} (left to pacman)");
+                eprintln!("btrpkg: {fname}: {e:#} (left to pacman)");
                 st.lock().unwrap().failed += 1;
                 d.set_btrpkg(&[]);
             }

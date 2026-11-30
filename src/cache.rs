@@ -1,5 +1,6 @@
 //! Cache housekeeping for btrpkg cache files: `cache-clean` keeps the newest N versions of each
-//! package's `.pkg.btr` (and its `.sig`), like `paccache -rk N` does for `.pkg.tar.*`.
+//! package's `NAME.pkg.tar`, like `paccache -rk N` (which takes them for package files and cleans
+//! them too). The `.pkg.btr` cache files of btrpkg versions before the tar cache file all go.
 //! Versions are compared like pacman's vercmp (libalpm's alpm_pkg_vercmp / rpmvercmp).
 use crate::store;
 use anyhow::Result;
@@ -70,29 +71,33 @@ pub(crate) fn vercmp(a: &str, b: &str) -> Ordering {
 #[derive(Default, Debug)]
 pub(crate) struct CleanStats { pub kept: usize, pub removed: usize, pub bytes: u64 }
 
-/// Keep the newest `keep` versions of every package's .pkg.btr in `dir`; remove the others and
-/// their .sig. Space freed is the files' allocated size, which overstates it for cache files
+/// Keep the newest `keep` versions of every package's cache file in `dir` and remove the others.
+/// Space freed is the files' allocated size, which overstates it for cache files
 /// that share extents with installed files.
 pub(crate) fn cache_clean(dir: &Path, keep: usize, dry_run: bool) -> Result<CleanStats> {
     let mut by_pkg: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new(); // name -> (version, stem)
+    let mut old = Vec::new(); // cache files of the format before the tar
     for e in fs::read_dir(dir)?.flatten() {
         let n = e.file_name();
+        if n.to_str().is_some_and(|n| n.ends_with(".pkg.btr") || n.ends_with(".pkg.btr.sig")) { old.push(e.path()); }
         let Some(stem) = n.to_str().and_then(store::cache_name) else { continue };
         if !e.file_type().is_ok_and(|t| t.is_file()) { continue; }
         let Some((name, ver)) = store::split_stem(stem) else { continue };
         by_pkg.entry(name.to_string()).or_default().push((ver.to_string(), stem.to_string()));
     }
     let mut st = CleanStats::default();
+    for p in old {
+        println!("{}{}", if dry_run { "would remove " } else { "removed " }, p.display());
+        crate::gc::remove(&p, dry_run, &mut st.bytes)?;
+        st.removed += 1;
+    }
     for (_, mut v) in by_pkg {
         v.sort_by(|a, b| vercmp(&b.0, &a.0)); // newest first
         for (k, (_, stem)) in v.iter().enumerate() {
             if k < keep { st.kept += 1; continue; }
-            for p in [dir.join(store::cache_rel(stem)), dir.join(format!("{}.sig", store::cache_rel(stem)))] {
-                if fs::symlink_metadata(&p).is_ok() {
-                    println!("{}{}", if dry_run { "would remove " } else { "removed " }, p.display());
-                }
-                crate::gc::remove(&p, dry_run, &mut st.bytes)?;
-            }
+            let p = dir.join(store::cache_rel(stem));
+            println!("{}{}", if dry_run { "would remove " } else { "removed " }, p.display());
+            crate::gc::remove(&p, dry_run, &mut st.bytes)?;
             st.removed += 1;
         }
     }
