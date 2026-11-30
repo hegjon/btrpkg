@@ -17,7 +17,7 @@ T=${T:-mise-bin omarchy-dev omarchy-local-ai omarchy-themes-intros owe omarchy-s
 CACHE=/var/cache/pacman/pkg
 DEV=$(ip -o route get 192.168.2.2 | grep -o 'dev [^ ]*' | cut -d' ' -f2)
 rx() { awk -v d="$DEV:" '$1==d{print $2}' /proc/net/dev; }
-clean() { for f in $(pacman --config $C -Sp --print-format "%f" $T); do rm -f $CACHE/${f%.pkg.tar.*}.pkg.btr $CACHE/${f%.pkg.tar.*}.pkg.btr.sig "$CACHE/$f" "$CACHE/$f.sig"; done; rm -rf $CACHE/download-btrpkg $CACHE/download-btrpkg.want; }
+clean() { for f in $(pacman --config $C -Sp --print-format "%f" $T); do rm -f $CACHE/${f%.pkg.tar.*}.pkg.tar "$CACHE/$f" "$CACHE/$f.sig"; done; rm -rf $CACHE/download-btrpkg $CACHE/download-btrpkg.want; }
 conf() { # $1: extra lines for [options], $2: server lines for [omarchy], $3: "only" drops the others
   awk -v o="$1" -v s="$2" -v only="${3:-}" -v b="$BTRPKG" '
     /^\[options\]/ {print; print "BtrPkgHelper = " b " --http h2"; if (o!="") print o; next}
@@ -26,10 +26,10 @@ conf() { # $1: extra lines for [options], $2: server lines for [omarchy], $3: "o
     inrepo && /^Server/ {if (only=="") print; next}
     {print}' $C > $BC
 }
-# package files (not .pkg.btr) of $T in the cache, and removing them again
+# package files (not cache files) of $T in the cache, and removing them again
 plain() { local n=0; for f in $(pacman --config $C -Sp --print-format "%f" $T); do [[ -e $CACHE/$f ]] && n=$((n+1)); done; echo $n; }
-# .pkg.btr files of $T in the cache
-btrs() { local n=0; for f in $(pacman --config $C -Sp --print-format "%f" $T); do [[ -e $CACHE/${f%.pkg.tar.*}.pkg.btr ]] && n=$((n+1)); done; echo $n; }
+# btrpkg cache files (NAME.pkg.tar) of $T in the cache
+btrs() { local n=0; for f in $(pacman --config $C -Sp --print-format "%f" $T); do [[ -e $CACHE/${f%.pkg.tar.*}.pkg.tar ]] && n=$((n+1)); done; echo $n; }
 unplain() { for f in $(pacman --config $C -Sp --print-format "%f" $T); do rm -f "$CACHE/$f" "$CACHE/$f.sig"; done; }
 fail=0; ok() { echo "ok - $*"; }; no() { echo "NOT OK - $*"; fail=1; }
 # every target in the cache, each as the form test 1 found (SMALLER: those whose package file is the

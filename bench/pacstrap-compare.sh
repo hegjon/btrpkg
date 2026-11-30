@@ -50,7 +50,7 @@ run() { # $1 scenario (stock|btr) $2 round
   local rt rx ct cx
   read -r rt rx < <(du_x "$root"); read -r ct cx < <(du_x "$cdir" 2>/dev/null || echo "0 0")
   local nb np
-  nb=$(find "$cdir" -maxdepth 1 -name '*.pkg.btr' | wc -l); np=$(find "$cdir" -maxdepth 1 -name '*.pkg.tar.*' ! -name '*.sig' | wc -l)
+  nb=$(find "$cdir" -maxdepth 1 -name '*.pkg.tar' | wc -l); np=$(find "$cdir" -maxdepth 1 -name '*.pkg.tar.*' ! -name '*.sig' | wc -l)
   printf '%s\t%s\t%s\t%.2f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$r" "$rc" "$(awk -v a="$t0" -v b="$t1" 'BEGIN{print b-a}')" \
     $((w1 - w0)) $((n1 - n0)) "$rt" "$rx" "$(disk "$root")" "$ct" "$cx" "$(disk "$cdir")" "$nb" "$np" | tee -a "$OUT/results.tsv"
   [[ $rc == 0 ]] || tail -15 "$OUT/$s-$r.out"

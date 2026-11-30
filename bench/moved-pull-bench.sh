@@ -15,9 +15,10 @@ w=$(mktemp -d "${TMPDIR:-/tmp}/moved-pull.XXXXXX")
 trap 'rm -rf "$w"' EXIT
 b0=${bins[0]}
 parts=${PARTS:-../pkg}
-"$b0" pull --unverified --no-fsync --parts "$parts" "$repo" "$old" "$w/old.pkg.btr" >/dev/null 2>&1
-"$b0" install "$w/old.pkg.btr" "$w/root" >/dev/null 2>&1
-rm -f "$w/old.pkg.btr"
+"$b0" pull --unverified --no-fsync --parts "$parts" "$repo" "$old" "$w/old.pkg.tar" >/dev/null 2>&1
+# (the cache file is a tar: unpacked without the package root's dotfiles, as pacman installs it)
+mkdir -p "$w/root"; bsdtar -xpf "$w/old.pkg.tar" -C "$w/root" --exclude '^.[A-Z]*'
+rm -f "$w/old.pkg.tar"
 name=$(bsdtar -xOf "$repo/$old.pkg.tar.zst" .PKGINFO | sed -n 's/^pkgname = //p')
 ver=$(bsdtar -xOf "$repo/$old.pkg.tar.zst" .PKGINFO | sed -n 's/^pkgver = //p')
 db="$w/root/var/lib/pacman/local/$name-$ver"
@@ -26,9 +27,9 @@ printf '%%NAME%%\n%s\n\n%%VERSION%%\n%s\n\n' "$name" "$ver" > "$db/desc"
 { echo '%FILES%'; bsdtar -tf "$repo/$old.pkg.tar.zst" | grep -v '^\.' | sort; echo; } > "$db/files"
 nbytes=$(stat -c %s "$repo/$new.pkg.tar.zst")
 for b in "${bins[@]}"; do
-    rm -f "$w/new.pkg.btr"
+    rm -f "$w/new.pkg.tar"
     s=$(date +%s%N)
-    line=$("$b" pull --unverified --no-fsync --parts "$parts" --installed "$w/root" "$repo" "$new" "$w/new.pkg.btr" 2>"$w/err" | grep '^download')
+    line=$("$b" pull --unverified --no-fsync --parts "$parts" --installed "$w/root" "$repo" "$new" "$w/new.pkg.tar" 2>"$w/err" | grep '^download')
     e=$(date +%s%N)
     moved=$(grep -o 'installed_moved: [0-9]*' "$w/err" | grep -o '[0-9]*$' || echo -)
     # download NAME INDEX FETCHED_CHUNKS FETCHED_BYTES REUSED_CHUNKS REUSED_BYTES INSTALLED_CHUNKS

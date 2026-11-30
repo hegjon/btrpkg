@@ -21,7 +21,7 @@ for m in t:
         ls = blk.strip().split('\n')
         if ls and ls[0].startswith('%'): f[ls[0]] = ls[1:]
     kv = dict(x.split('=', 1) for x in f.get('%DATA%', []) if '=' in x)
-    if 'btrpkg.id' in kv: out.append(f"{kv['btrpkg.index'][:-8]}={kv['btrpkg.id']}")
+    if 'btrpkg.id' in kv: out.append(f"{f['%FILENAME%'][0].rsplit('.pkg.tar.', 1)[0]}={kv['btrpkg.id']}")
 out.sort()
 n = int(sys.argv[2]); step = max(1, len(out) // n)
 print(' '.join(out[::step][:n]))

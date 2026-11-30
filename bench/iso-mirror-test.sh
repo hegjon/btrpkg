@@ -68,7 +68,7 @@ mkdir "$TOP/@isotest-btr/btrpkg-cache"
 conf "$T/btr" "BtrPkgHelper = /usr/bin/btrpkg" "CacheDir = $TOP/@isotest-btr/btrpkg-cache/" > "$T/btr.conf"
 pacstrap-btrpkg -C "$T/btr.conf" -c -G -M "$TOP/@isotest-btr/root" "${IMAGE[@]}" > "$OUT/image-btr.out" 2>&1
 grep -E "btrpkg|warning|error" "$OUT/image-btr.out" | head -5 || true
-echo "cache: $(find "$TOP/@isotest-btr/btrpkg-cache" -name '*.pkg.btr' | wc -l) .pkg.btr, $(du -sm --apparent-size "$TOP/@isotest-btr/btrpkg-cache" | cut -f1) MiB"
+echo "cache: $(find "$TOP/@isotest-btr/btrpkg-cache" -name '*.pkg.tar' | wc -l) cache files, $(du -sm --apparent-size "$TOP/@isotest-btr/btrpkg-cache" | cut -f1) MiB"
 big=$(find "$TOP/@isotest-btr/root/usr/bin" -type f -size +500k | head -1)
 echo "extents of ${big#"$TOP"/}: $(filefrag -v "$big" | grep -c encoded) encoded, $(filefrag -v "$big" | grep -c shared) shared"
 rm -rf "$TOP/@isotest-btr/btrpkg-cache"
@@ -85,7 +85,7 @@ echo "== per-machine install from the shipped btrpkg mirror (target cache, no bi
 conf "$T/ship" "BtrPkgHelper = /usr/bin/btrpkg" > "$T/btr-live.conf"
 pacstrap-btrpkg -C "$T/btr-live.conf" -K "$TOP/@isotest-btr/root" "${SHIP[@]}" --noconfirm --needed > "$OUT/delta-btr.out" 2>&1
 grep -E "btrpkg|warning|error" "$OUT/delta-btr.out" | head -5 || true
-echo "target cache: $(find "$TOP/@isotest-btr/root/var/cache/pacman/pkg" -name '*.pkg.btr' -printf '%f ' )"
+echo "target cache: $(find "$TOP/@isotest-btr/root/var/cache/pacman/pkg" -name '*.pkg.tar' -printf '%f ' )"
 echo "== a package the shipped mirror lacks must fail cleanly"
 if pacstrap-btrpkg -C "$T/btr-live.conf" "$TOP/@isotest-btr/root" nano --noconfirm --needed > "$OUT/missing.out" 2>&1; then
   echo "UNEXPECTED: nano installed"; else echo "refused as expected: $(grep -m1 -iE 'error|failed' "$OUT/missing.out")"; fi

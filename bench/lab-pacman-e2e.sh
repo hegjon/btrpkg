@@ -37,7 +37,7 @@ pacman -Q "${T[@]}" | tr '\n' ' '; echo
 newfiles=$(pacman --config $CONF -Sp --print-format '%f' "${T[@]}")
 S=$(snapper -c root create -c number -p -d "btrpkg pacman e2e baseline"); echo "baseline snapshot $S"
 clean_cache() {
-  for f in $newfiles; do b=${f%.pkg.tar.*}; rm -f "$CACHE/$f" "$CACHE/$f.sig" "$CACHE/$b.pkg.btr" "$CACHE/$b.pkg.btr.sig" "$CACHE/$b.pkg.btr.part"; done
+  for f in $newfiles; do b=${f%.pkg.tar.*}; rm -f "$CACHE/$f" "$CACHE/$f.sig" "$CACHE/$b.pkg.tar" "$CACHE/$b.pkg.tar.part"; done
 }
 manifest() { # $1 out file
   for p in "${T[@]}"; do pacman -Qlq $p; done | sort -u | while read -r f; do
@@ -78,7 +78,7 @@ run() { # $1 scenario $2 round
   w1=$(written); u1=$(used)
   bad=$(pacman -Qkk "${T[@]}" 2>&1 | grep 'total files' | awk '{s+=$(NF-2)} END{print s+0}')
   manifest $OUT/$1-$2.manifest; dbcopy $OUT/$1-$2.db
-  ls "$CACHE" | grep -c '\.pkg\.btr$' > $OUT/$1-$2.btrcount
+  find "$CACHE" -maxdepth 1 -name '*.pkg.tar' | wc -l > $OUT/$1-$2.btrcount
   printf '%s\t%s\t%s\t%.2f\t%s\t%s\t%s\t%s\n' $1 $2 $ok $(awk -v a=$a -v b=$b 'BEGIN{print b-a}') $((w1-w0)) $((u1-u0)) $bad $(cat $OUT/$1-$2.btrcount) | tee -a $OUT/results.tsv
   snapper -c root undochange $S..0 >/dev/null 2>&1 || { echo "undochange failed"; exit 1; }
   python3 /tmp/fix-mtimes.py "${T[@]}" >/dev/null

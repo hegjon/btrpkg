@@ -47,7 +47,7 @@ for s in stock btr; do
   # -dd: only these packages; --noscriptlet: an empty root has no shell
   t0=$EPOCHREALTIME
   $P --config "$W/$s.conf" -r "$W/$s-root" -S --noconfirm -dd --noscriptlet "$@" > "$W/$s.out" 2>&1; rc=$?
-  echo "$s: exit $rc, from the mirror: $(grep -c "192.168.2.2:1764" "$W/$s.out" 2>/dev/null) 404s, $(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN{printf "%.1f", b-a}') s, cache: $(find "$W/$s-cache" -maxdepth 1 -name '*.pkg.btr' | wc -l) .pkg.btr, $(find "$W/$s-cache" -maxdepth 1 -name '*.pkg.tar.*' ! -name '*.sig' | wc -l) .pkg.tar"
+  echo "$s: exit $rc, from the mirror: $(grep -c "192.168.2.2:1764" "$W/$s.out" 2>/dev/null) 404s, $(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN{printf "%.1f", b-a}') s, cache: $(find "$W/$s-cache" -maxdepth 1 -name '*.pkg.tar' | wc -l) btrpkg cache files, $(find "$W/$s-cache" -maxdepth 1 -name '*.pkg.tar.*' ! -name '*.sig' | wc -l) package files"
   [[ $rc == 0 ]] || tail -5 "$W/$s.out"
 done
 python3 /tmp/compare-roots.py "$W/stock-root" "$W/btr-root" | tail -3

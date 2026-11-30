@@ -15,7 +15,7 @@ for p in "$@"; do
         bsdtar -xOf $W/db/sync/$f.db 2>/dev/null; done |
       awk -v p="$p" '/^%NAME%$/{getline n} n==p && /^btrpkg.parts=/{print; exit}')
   pacman-btrpkg --config $W/pacman.conf -Sw --noconfirm -dd "$p" > $W/out 2>&1; rc=$?
-  f=$(find $W/cache -name "$p-[0-9]*.pkg.btr" -printf '%f\n' | head -1)
+  f=$(find $W/cache -name "$p-[0-9]*.pkg.tar" -printf '%f\n' | head -1)
   # -Sw checked every btrpart against the index and the index against the database's ID
   if [[ $rc == 0 && -n $f ]] && btrpkg info "$W/cache/$f" >/dev/null 2>&1; then
     echo "ok   $p: $f (${d:-no btrpkg.parts})"
