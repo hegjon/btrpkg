@@ -4,6 +4,24 @@ The current state is in `README.md`. The sections below were written as the work
 `.btridx`, `chunks/`) and options that have changed since. The first prototype's own description
 is at the end ("The spike").
 
+## zstd decoder changes for levels 13-15: nothing worth carrying (2026-12-01)
+
+Follow-up to the entry below: can changing zstd's decoder close the 13-15 gap? Eight variants of
+the sequence decoder (patched zstd 1.6.0; bigger match copies, short-offset paths, branchless
+repcodes, fused bit extraction, batched and pipelined decoding), each checked byte-identical, timed
+on the desktop and on 11 lab machines (x86 from Core 2 to Meteor Lake, M1, Oryon, Cortex-A53),
+userspace and built with the kernel's flags. Kit and tables: `~/Work/bench-2026-12-01-zstd-l13-decode/`
+(README part 2).
+
+- The decoder spends the same ~40 cycles per sequence at every level (desktop); level 15 is slower
+  because it has 24% more sequences. That is fixed by the format, so no decoder change can recover it.
+- Best variant (always copy 32 bytes of a match): +1-2% with the kernel's flags on Broadwell and
+  newer Intel, Zen 5 and AMD Puma, +2-6% userspace on Skylake, Meteor Lake, M1 and Oryon, but -2..-6%
+  on Core 2, Silvermont and Cortex-A53. Level 15 stays 16-23% slower than 12 everywhere.
+- Fused bit extraction loses 11-23% in kernel builds (the kernel's UBSAN shift checks); batching
+  and zstd's pipelined decoder lose 9-24%.
+- No patch proposed for libzstd or the kernel. Level 12 stays the btrpart level.
+
 ## zstd levels 13-15: block splitting and the optimal parser's sequences (2026-12-01)
 
 Why levels 13+ decode slower than 12 on 128 KiB btrparts, and whether it can be fixed; kit and
