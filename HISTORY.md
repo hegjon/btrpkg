@@ -4,6 +4,25 @@ The current state is in `README.md`. The sections below were written as the work
 `.btridx`, `chunks/`) and options that have changed since. The first prototype's own description
 is at the end ("The spike").
 
+## zstd levels 13-15: block splitting and the optimal parser's sequences (2026-12-01)
+
+Why levels 13+ decode slower than 12 on 128 KiB btrparts, and whether it can be fixed; kit and
+full tables in `~/Work/bench-2026-12-01-zstd-l13-decode/` (6 packages, 737 MB of 128 KiB chunks;
+desktop 9950X, one core, libzstd 1.6.0 and 1.5.7, plus the 1.5.7 decoder built with the kernel's
+flags).
+
+- Two causes. From level 13 (btopt+) zstd's post-block splitter (`ZSTD_c_splitAfterSequences`)
+  cuts each frame into ~2 blocks, each with its own Huffman/FSE tables to build. Switched off, L13
+  goes from -13% to -6% decode against L12 and L15 from -23% to -18%, for +0.5% size; the same
+  with the 1.5.7 encoder and the kernel-flags decoder (one-shot and 4 KiB streaming).
+- The rest is the optimal parser: 24% more sequences than L12, more repcodes 2/3 and more
+  overlapping copies (offset < 16), so more branch misses (perf: same instructions as L12 at
+  equal sequence count, 29% more misses).
+- Parser tuning (minMatch, per-sequence and repcode/short-offset prices in a patched libzstd)
+  moves along the same size/speed curve: nothing with stock libzstd is smaller than L12 at L12's
+  speed; the best patched parse is 0.6% smaller. Level 12 stays the default (its splitter is
+  off already). If a level above 12 is ever used, set `splitAfterSequences` off.
+
 ## Simplified: the cache file is a tar, 72-byte table entries, no pacbtr (2026-11-30)
 
 Seven of twelve simplifications listed that day, in three steps.
